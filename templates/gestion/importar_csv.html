@@ -16,7 +16,7 @@
                     </p>
                 </div>
                 <a href="{% url 'agentes_list' %}" class="btn btn-outline-secondary btn-sm">
-                    <i class="bi bi-arrow-left me-1"></i>Padrón
+                    <i class="bi bi-arrow-left me-1"></i>Catálogo
                 </a>
             </div>
         </div>
@@ -31,12 +31,12 @@
             <div class="card-body small text-muted">
                 <p class="mb-2">El archivo puede estar delimitado por comas (<code>,</code>) o punto y coma (<code>;</code>) y debe contener las siguientes cabeceras:</p>
                 <div class="p-2 rounded bg-light text-primary font-monospace mb-2 border" style="font-size: 0.85rem;">
-                    apellido,nombre,dni,legajo,condicion_revista,email,telefono
+                    apellido,nombre,dni,legajo,email,telefono
                 </div>
                 <ul class="mb-0 ps-3">
                     <li><strong>dni:</strong> Obligatorio. Se preservan estrictamente los ceros a la izquierda (ej: <code>04812345</code>) conforme a <strong>RN-01</strong>.</li>
                     <li><strong>apellido</strong> y <strong>nombre:</strong> Obligatorios.</li>
-                    <li><strong>condicion_revista:</strong> Opcional (por defecto: <code>INTERINO</code>). Valores: <code>TITULAR</code>, <code>INTERINO</code>, <code>SUPLENTE</code>.</li>
+                    <li>La situación de revista <strong>no se carga</strong> por CSV: se define en cada designación. Si el archivo trae la columna <code>condicion_revista</code>, se ignora.</li>
                 </ul>
             </div>
         </div>

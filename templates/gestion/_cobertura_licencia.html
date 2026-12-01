@@ -1,0 +1,16 @@
+{% comment %}Cobertura por licencia: quién suple al docente y cuántos días restan. Contexto: cob (dict del servicio).{% endcomment %}
+{% if cob %}
+<div class="mt-1 p-1 px-2 rounded border border-warning bg-warning-subtle text-dark" style="font-size: 0.75rem;">
+    <i class="bi bi-person-fill-exclamation me-1"></i>
+    {% if cob.en_curso %}En licencia · cubierto por <strong>{{ cob.suplente.nombre_completo }}</strong>
+        <div class="text-muted">
+            Finaliza el {{ cob.hasta|date:"d/m/Y" }} ·
+            {% if cob.dias_restantes == 0 %}<strong>último día (hoy)</strong>
+            {% else %}restan <strong>{{ cob.dias_restantes }} día{{ cob.dias_restantes|pluralize }}</strong>{% endif %}
+        </div>
+    {% else %}Licencia programada · suplente <strong>{{ cob.suplente.nombre_completo }}</strong>
+        <div class="text-muted">Del {{ cob.desde|date:"d/m/Y" }} al {{ cob.hasta|date:"d/m/Y" }}</div>
+    {% endif %}
+    {% if cob.formulario %}<div class="text-muted">Form. {{ cob.formulario }}</div>{% endif %}
+</div>
+{% endif %}

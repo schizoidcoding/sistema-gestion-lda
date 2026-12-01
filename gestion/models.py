@@ -23,8 +23,41 @@ class Carrera(models.Model):
         return f"{self.nombre} ({self.codigo})"
 
 
+class Cargo(models.Model):
+    """Cargos del instituto (cambios 8 y 9): docente, bedel, secretaría, rector, conserje, etc."""
+    CATEGORIAS = [
+        ("DOCENTE", "Docente"),
+        ("BEDEL", "Bedel"),
+        ("SECRETARIA", "Secretaría"),
+        ("RECTOR", "Rectoría"),
+        ("CONSERJE", "Conserje"),
+        ("OTRO", "Otro"),
+    ]
+
+    codigo = models.CharField(max_length=10, unique=True, verbose_name="Código de Cargo (numérico)")
+    nombre = models.CharField(max_length=120, unique=True, verbose_name="Nombre del Cargo")
+    categoria = models.CharField(max_length=15, choices=CATEGORIAS, default="DOCENTE", verbose_name="Categoría")
+    activo = models.BooleanField(default=True, verbose_name="Activo")
+    creado_en = models.DateTimeField(auto_now_add=True)
+    modificado_en = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Cargo"
+        verbose_name_plural = "Cargos"
+        ordering = ["categoria", "nombre"]
+
+    def __str__(self):
+        return f"{self.nombre} ({self.codigo})"
+
+
 class Materia(models.Model):
     carrera = models.ForeignKey(Carrera, on_delete=models.CASCADE, related_name="materias", verbose_name="Carrera")
+    # Cambio 7: una materia puede dictarse en varias carreras. ``carrera`` es la principal
+    # (se conserva por compatibilidad con designaciones, exportaciones y reportes);
+    # estas son las demás carreras donde también forma parte del plan.
+    carreras_adicionales = models.ManyToManyField(
+        Carrera, blank=True, related_name="materias_compartidas", verbose_name="Otras carreras donde se dicta"
+    )
     codigo = models.CharField(max_length=30, verbose_name="Código de Materia")
     nombre = models.CharField(max_length=200, verbose_name="Espacio Curricular / Materia")
     anio_cursada = models.IntegerField(default=1, verbose_name="Año de Cursada")
@@ -40,6 +73,12 @@ class Materia(models.Model):
 
     def __str__(self):
         return f"{self.nombre} - {self.carrera.codigo} (Año {self.anio_cursada})"
+
+    @property
+    def todas_las_carreras(self):
+        """Carrera principal + carreras adicionales (sin repetir, principal primero)."""
+        extra = [c for c in self.carreras_adicionales.all() if c.pk != self.carrera_id]
+        return [self.carrera] + extra
 
 
 class Agente(models.Model):
@@ -126,6 +165,7 @@ class Designacion(models.Model):
 
     agente = models.ForeignKey(Agente, on_delete=models.CASCADE, related_name="designaciones", verbose_name="Docente / Agente")
     materia = models.ForeignKey(Materia, on_delete=models.CASCADE, related_name="designaciones", verbose_name="Espacio Curricular")
+    cargo = models.ForeignKey(Cargo, on_delete=models.PROTECT, null=True, blank=True, related_name="designaciones", verbose_name="Cargo")
     cargo_codigo = models.CharField(max_length=150, default="Cátedra / Horas Cátedra", verbose_name="Cargo o Código")
     situacion_revista = models.CharField(max_length=10, choices=REVISTA_CHOICES, default="TIT", verbose_name="Situación de Revista")
     
@@ -546,8 +586,13 @@ class NovedadAsistencia(models.Model):
     class Meta:
         verbose_name = "Novedad Diaria de Asistencia"
         verbose_name_plural = "Asistencia Diaria del Personal"
-        unique_together = ("agente", "fecha")
         ordering = ["-fecha", "agente__apellido", "agente__nombre"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["agente", "fecha"], name="uniq_novedad_agente_fecha",
+                violation_error_message="Ya existe una novedad de asistencia para este docente en esa fecha (RN-06).",
+            ),
+        ]
 
     def __str__(self):
         return f"{self.fecha.strftime('%d/%m/%Y')} - {self.agente.apellido}: {self.get_estado_display()}"
@@ -568,8 +613,13 @@ class Disposicion(models.Model):
     class Meta:
         verbose_name = "Disposición Interna"
         verbose_name_plural = "Disposiciones Internas"
-        unique_together = ("anio", "numero")
         ordering = ["anio", "numero"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["anio", "numero"], name="uniq_disposicion_anio_numero",
+                violation_error_message="Ya existe una disposición con ese año y número correlativo.",
+            ),
+        ]
 
     def __str__(self):
         return self.numero_formateado

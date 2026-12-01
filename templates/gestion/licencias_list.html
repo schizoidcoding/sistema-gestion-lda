@@ -13,7 +13,10 @@
                 Codificación reglamentaria según el <strong>PDF Maestro de Criterios (Hojas 1 a 6)</strong> e imputación a Cuadros <strong>IL-01</strong> e <strong>IL-02</strong>.
             </p>
         </div>
-        <span class="badge bg-primary text-white p-2">Total: {{ licencias|length }} Tipos Normativos</span>
+        <div class="d-flex align-items-center gap-2">
+            <span class="badge bg-primary text-white p-2">Total: {{ licencias|length }} Tipos Normativos</span>
+            {% if puede_gestionar %}<a href="{% url 'licencia_create' %}" class="btn btn-ies btn-sm"><i class="bi bi-plus-circle me-1"></i>Nuevo artículo</a>{% endif %}
+        </div>
     </div>
 </div>
 
@@ -29,6 +32,7 @@
                     <th class="text-center">Cuadro Asignado</th>
                     <th class="text-center">Haberes</th>
                     <th class="text-center">Tope Anual</th>
+                    {% if puede_gestionar %}<th class="text-center" style="width: 150px;">Acciones</th>{% endif %}
                 </tr>
             </thead>
             <tbody>
@@ -61,10 +65,17 @@
                             <span class="text-muted">Sin tope fijo</span>
                         {% endif %}
                     </td>
+                    {% if puede_gestionar %}<td class="text-center text-nowrap">
+                        <a href="{% url 'licencia_edit' lic.pk %}" class="btn btn-sm btn-outline-primary"><i class="bi bi-pencil"></i></a>
+                        <form method="post" action="{% url 'licencia_baja' lic.pk %}" class="d-inline">{% csrf_token %}
+                            <button class="btn btn-sm {% if lic.activo %}btn-outline-danger{% else %}btn-outline-success{% endif %}" title="{% if lic.activo %}Dar de baja{% else %}Reactivar{% endif %}">
+                                <i class="bi {% if lic.activo %}bi-slash-circle{% else %}bi-arrow-counterclockwise{% endif %}"></i></button>
+                        </form>
+                    </td>{% endif %}
                 </tr>
                 {% empty %}
                 <tr>
-                    <td colspan="7" class="text-center py-4 text-muted">
+                    <td colspan="8" class="text-center py-4 text-muted">
                         No hay licencias registradas en la base de datos.
                     </td>
                 </tr>

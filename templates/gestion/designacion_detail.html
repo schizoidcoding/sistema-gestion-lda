@@ -70,6 +70,11 @@
                             <span class="badge bg-secondary">{{ desig.situacion_revista }}</span>
                         {% endif %}
                     </li>
+                    {% if desig.cobertura_licencia %}
+                    <li class="list-group-item px-0">
+                        {% include 'gestion/_cobertura_licencia.html' with cob=desig.cobertura_licencia %}
+                    </li>
+                    {% endif %}
                     <li class="list-group-item px-0 d-flex justify-content-between align-items-center">
                         <span class="text-muted">Carga Total Activa del Agente:</span>
                         <strong class="text-primary">{{ desig.agente.horas_activas_semanales }} hs / {{ desig.agente.max_horas_semanales }} hs</strong>

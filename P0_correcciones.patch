@@ -1,0 +1,1503 @@
+diff --git a/gestion/context_processors.py b/gestion/context_processors.py
+new file mode 100644
+index 0000000..470e81e
+--- /dev/null
++++ b/gestion/context_processors.py
+@@ -0,0 +1,12 @@
++from .permisos import (GRUPO_ADMIN, ROLES_AUDITORIA, ROLES_GESTION, roles_de)
++
++
++def roles(request):
++    """Banderas de rol para ocultar en el menú lo que el usuario no puede usar.
++    (La seguridad real se aplica en cada vista con @rol_requerido.)"""
++    actuales = roles_de(request.user)
++    return {
++        "puede_gestionar": bool(actuales & set(ROLES_GESTION)),
++        "puede_auditar": bool(actuales & set(ROLES_AUDITORIA)),
++        "es_administracion": GRUPO_ADMIN in actuales,
++    }
+diff --git a/gestion/forms.py b/gestion/forms.py
+index 9789bb3..981ca91 100644
+--- a/gestion/forms.py
++++ b/gestion/forms.py
+@@ -2,6 +2,7 @@ import os
+ from django import forms
+ from django.core.exceptions import ValidationError
+ from datetime import date
++from .utils import parse_id
+ from .models import (
+     Agente, Carrera, Materia, Designacion, HorarioDesignacion, Suplencia,
+     TipoLicencia, NovedadAsistencia
+@@ -257,8 +258,9 @@ class SuplenciaForm(forms.ModelForm):
+         }
+ 
+     def __init__(self, *args, **kwargs):
+-        materia_id = kwargs.pop("materia_id", None)
+-        excluir_agente_id = kwargs.pop("excluir_agente_id", None)
++        # Los ids pueden venir de parámetros de la petición: se saneaban antes de filtrar
++        materia_id = parse_id(kwargs.pop("materia_id", None))
++        excluir_agente_id = parse_id(kwargs.pop("excluir_agente_id", None))
+         super().__init__(*args, **kwargs)
+         self.fields["designacion_cubierta"].required = False
+         qs = Designacion.objects.filter(activo=True, situacion_revista__in=["TIT", "INT"]).select_related("agente", "materia")
+diff --git a/gestion/models.py b/gestion/models.py
+index 2969f66..b4f8c21 100644
+--- a/gestion/models.py
++++ b/gestion/models.py
+@@ -618,6 +618,23 @@ class RenglonMensual(models.Model):
+         return f"[{self.cuadro}] {self.agente.apellido} - {self.materia_nombre} ({self.desde} al {self.hasta}) {self.horas_afectadas} hs"
+ 
+ 
++class AuditoriaInmutableError(PermissionError):
++    """Se intentó modificar o borrar un registro de la bitácora (RF-20)."""
++
++
++class AuditoriaQuerySet(models.QuerySet):
++    """La bitácora es de solo-agregado: se bloquean update/delete masivos."""
++
++    def update(self, **kwargs):
++        raise AuditoriaInmutableError("La bitácora de auditoría es inmutable: no admite modificaciones.")
++
++    def delete(self):
++        raise AuditoriaInmutableError("La bitácora de auditoría es inmutable: no admite borrados.")
++
++    def bulk_update(self, objs, fields, batch_size=None):
++        raise AuditoriaInmutableError("La bitácora de auditoría es inmutable: no admite modificaciones.")
++
++
+ class Auditoria(models.Model):
+     usuario = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="auditorias", verbose_name="Usuario")
+     usuario_nombre = models.CharField(max_length=100, verbose_name="Nombre de Usuario")
+@@ -626,10 +643,21 @@ class Auditoria(models.Model):
+     ip = models.GenericIPAddressField(null=True, blank=True, verbose_name="Dirección IP")
+     timestamp = models.DateTimeField(auto_now_add=True, db_index=True, verbose_name="Fecha y Hora")
+ 
++    objects = AuditoriaQuerySet.as_manager()
++
+     class Meta:
+         verbose_name = "Registro de Auditoría"
+         verbose_name_plural = "Bitácora de Auditoría Inmutable"
+         ordering = ["-timestamp"]
+ 
++    def save(self, *args, **kwargs):
++        # Solo se permite INSERTAR; un registro ya guardado no puede modificarse.
++        if not self._state.adding:
++            raise AuditoriaInmutableError("La bitácora de auditoría es inmutable: no admite modificaciones.")
++        super().save(*args, **kwargs)
++
++    def delete(self, *args, **kwargs):
++        raise AuditoriaInmutableError("La bitácora de auditoría es inmutable: no admite borrados.")
++
+     def __str__(self):
+         return f"{self.timestamp.strftime('%d/%m/%Y %H:%M')} | {self.usuario_nombre} | {self.accion}"
+diff --git a/gestion/permisos.py b/gestion/permisos.py
+new file mode 100644
+index 0000000..cc03bed
+--- /dev/null
++++ b/gestion/permisos.py
+@@ -0,0 +1,54 @@
++"""Control de acceso por rol (RF-19).
++
++Roles institucionales (grupos de Django):
++    - Bedelía:        registro diario de asistencia, recepción de formularios,
++                      suplencias y consultas.
++    - Secretaría:     todo lo de Bedelía + legajos, carreras, cátedras,
++                      procesamiento mensual, importación y auditoría.
++    - Administración: superusuario; además gestiona usuarios (/admin/).
++
++La matriz de la sección «MATRIZ» es la ÚNICA fuente de verdad: ninguna vista
++decide roles por su cuenta.
++"""
++from functools import wraps
++
++from django.contrib.auth.decorators import login_required
++from django.core.exceptions import PermissionDenied
++
++GRUPO_BEDELIA = "Bedelía"
++GRUPO_SECRETARIA = "Secretaría"
++GRUPO_ADMIN = "Administración"
++
++# --------------------------------------------------------------------- MATRIZ
++ROLES_OPERATIVOS = (GRUPO_BEDELIA, GRUPO_SECRETARIA, GRUPO_ADMIN)   # uso diario
++ROLES_GESTION = (GRUPO_SECRETARIA, GRUPO_ADMIN)                     # altas, bajas, mensual, CSV
++ROLES_AUDITORIA = (GRUPO_SECRETARIA, GRUPO_ADMIN)                   # consulta de bitácora
++# ----------------------------------------------------------------------------
++
++
++def roles_de(user):
++    """Conjunto de roles del usuario. El superusuario equivale a Administración."""
++    if not getattr(user, "is_authenticated", False):
++        return set()
++    roles = set(user.groups.values_list("name", flat=True))
++    if user.is_superuser:
++        roles.add(GRUPO_ADMIN)
++    return roles
++
++
++def tiene_rol(user, *roles):
++    return bool(roles_de(user) & set(roles))
++
++
++def rol_requerido(*roles):
++    """Exige sesión iniciada y pertenecer a alguno de ``roles``.
++    Sin sesión redirige al login; con sesión pero sin rol responde 403."""
++    def decorador(vista):
++        @wraps(vista)
++        @login_required
++        def envoltura(request, *args, **kwargs):
++            if not tiene_rol(request.user, *roles):
++                raise PermissionDenied("Tu rol no tiene permiso para esta pantalla.")
++            return vista(request, *args, **kwargs)
++        return envoltura
++    return decorador
+diff --git a/gestion/services/horarios.py b/gestion/services/horarios.py
+index 1334fc2..874feb4 100644
+--- a/gestion/services/horarios.py
++++ b/gestion/services/horarios.py
+@@ -58,6 +58,36 @@ class HorarioService:
+                 })
+         return franjas_encontradas
+ 
++    @classmethod
++    def franjas_en_fecha_precargadas(cls, agente: Agente, fecha: date) -> list[dict]:
++        """Igual que ``obtener_franjas_docente_en_fecha`` pero opera en memoria sobre
++        ``agente.designaciones`` y ``designaciones.horarios`` ya precargados con
++        ``prefetch_related``. Evita consultas por docente al armar la grilla diaria.
++
++        Tolera designaciones sin ``dia_semana`` legacy (None) y contempla las
++        franjas de varios días de una misma cátedra."""
++        nombre_dia = DIAS_SEMANA_ORDEN.get(fecha.weekday(), "").lower()
++        franjas = []
++        for desig in agente.designaciones.all():
++            if not desig.esta_vigente_en(fecha):
++                continue
++            horarios_activos = [h for h in desig.horarios.all() if h.activo]
++            if horarios_activos:
++                for h in horarios_activos:
++                    if (h.dia_semana or "").lower() == nombre_dia:
++                        franjas.append({
++                            "designacion": desig, "horario": h, "dia_semana": h.dia_semana,
++                            "hora_inicio": h.hora_inicio, "hora_fin": h.hora_fin,
++                            "horas_catedra": h.horas_catedra, "materia": desig.materia,
++                        })
++            elif (desig.dia_semana or "").lower() == nombre_dia:
++                franjas.append({
++                    "designacion": desig, "horario": None, "dia_semana": desig.dia_semana,
++                    "hora_inicio": desig.hora_inicio, "hora_fin": desig.hora_fin,
++                    "horas_catedra": desig.horas_catedra or 0, "materia": desig.materia,
++                })
++        return franjas
++
+     @classmethod
+     def calcular_horas_docente_en_fecha(cls, agente: Agente, fecha: date) -> int:
+         """Suma de horas cátedra que el docente debe dictar en una fecha calendario específica."""
+diff --git a/gestion/test_p0.py b/gestion/test_p0.py
+new file mode 100644
+index 0000000..e37e655
+--- /dev/null
++++ b/gestion/test_p0.py
+@@ -0,0 +1,309 @@
++"""Pruebas de los puntos críticos (P0): robustez, roles, bajas por POST,
++grilla con franjas y bitácora inmutable."""
++from datetime import date, time
++
++from django.contrib.auth.models import Group, User
++from django.test import Client, RequestFactory, TestCase, override_settings
++from django.urls import reverse
++
++from .models import (
++    Agente, Auditoria, AuditoriaInmutableError, Carrera, Designacion,
++    HorarioDesignacion, Materia,
++)
++from .permisos import GRUPO_ADMIN, GRUPO_BEDELIA, GRUPO_SECRETARIA
++from .services import registrar_auditoria
++from .utils import get_client_ip, parse_fecha, parse_int, parse_mes_anio
++
++BASURA = ["abc", "", "-1", "0", "13", "99999999999999999999", "2026-02-30", "%00", "<script>alert(1)</script>", "' OR 1=1 --"]
++
++
++def crear_usuario(username, grupo=None, superuser=False):
++    if superuser:
++        u = User.objects.create_superuser(username, f"{username}@x.com", "clave12345")
++    else:
++        u = User.objects.create_user(username, password="clave12345")
++        if grupo:
++            u.groups.add(Group.objects.get_or_create(name=grupo)[0])
++    return u
++
++
++class BaseP0(TestCase):
++    @classmethod
++    def setUpTestData(cls):
++        cls.bedelia = crear_usuario("bed", GRUPO_BEDELIA)
++        cls.secretaria = crear_usuario("sec", GRUPO_SECRETARIA)
++        cls.admin = crear_usuario("adm", GRUPO_ADMIN)
++        cls.superu = crear_usuario("root", superuser=True)
++        cls.sin_rol = crear_usuario("norol")
++        cls.carrera = Carrera.objects.create(codigo="TEC-DS", nombre="Tecnicatura en Desarrollo de Software")
++        cls.materia = Materia.objects.create(carrera=cls.carrera, nombre="Programación III", anio_cursada=3, horas_semanales=4)
++        cls.agente = Agente.objects.create(dni="04812345", legajo="L-1", apellido="Pérez", nombre="Ana")
++        cls.desig = Designacion.objects.create(agente=cls.agente, materia=cls.materia, dia_semana="Lunes", horas_catedra=4, activo=True)
++
++    def cliente(self, usuario):
++        c = Client(raise_request_exception=False)
++        c.force_login(usuario)
++        return c
++
++
++# ===================================================================== P0-1
++class RobustezParametrosTests(BaseP0):
++    def urls_get(self):
++        a, d, c = self.agente.pk, self.desig.pk, self.carrera.pk
++        return [
++            reverse("dashboard"), reverse("asistencia_diaria"), reverse("procesamiento_mensual"),
++            reverse("exportar_excel_mensual"), reverse("agentes_list"), reverse("agente_detail", args=[a]),
++            reverse("agente_edit", args=[a]), reverse("agente_create"), reverse("designaciones_list"),
++            reverse("designacion_create"), reverse("suplencia_create"), reverse("designacion_detail", args=[d]),
++            reverse("designacion_edit", args=[d]), reverse("carreras_list"), reverse("carrera_create"),
++            reverse("carrera_edit", args=[c]), reverse("materias_list"), reverse("materia_create"),
++            reverse("licencias_list"), reverse("calendario"), reverse("alertas"), reverse("importar_csv"),
++            reverse("consultas"), reverse("auditoria"),
++            reverse("recepcion_formulario", args=[a, "2026-03-03"]),
++        ]
++
++    def test_ninguna_url_get_devuelve_500_con_parametros_basura(self):
++        claves = ["mes", "anio", "fecha", "page", "agente_id", "materia_id", "designacion_id", "estado", "q", "nivel", "next", "dias"]
++        fallos = []
++        for usuario in (self.secretaria, self.bedelia):
++            c = self.cliente(usuario)
++            for url in self.urls_get():
++                for valor in BASURA:
++                    qs = "&".join(f"{k}={valor}" for k in claves)
++                    r = c.get(f"{url}?{qs}")
++                    if r.status_code >= 500:
++                        fallos.append((usuario.username, url, valor, r.status_code))
++        self.assertEqual(fallos, [], f"URLs con error 500: {fallos[:10]}")
++
++    def test_rutas_con_fecha_o_pk_basura_no_dan_500(self):
++        c = self.cliente(self.secretaria)
++        for valor in ["zzzz", "2026-13-45", "0000-00-00", "<b>"]:
++            r = c.get(reverse("recepcion_formulario", args=[self.agente.pk, valor]))
++            self.assertLess(r.status_code, 500, valor)
++        self.assertEqual(c.get("/agentes/99999999/").status_code, 404)
++
++    def test_ninguna_url_post_devuelve_500_con_datos_basura(self):
++        c = self.cliente(self.secretaria)
++        destinos = [
++            reverse("asistencia_diaria"), reverse("procesamiento_mensual"), reverse("calendario"),
++            reverse("agente_create"), reverse("designacion_create"), reverse("suplencia_create"),
++            reverse("carrera_create"), reverse("materia_create"), reverse("importar_csv"),
++            reverse("agente_edit", args=[self.agente.pk]), reverse("designacion_edit", args=[self.desig.pk]),
++            reverse("recepcion_formulario", args=[self.agente.pk, "2026-03-03"]),
++        ]
++        campos = ["agente_id", "estado", "dias", "fecha", "mes", "anio", "accion", "tipo_licencia_id",
++                  "suplente_id", "fecha_desde", "fecha_hasta", "formulario_numero", "descripcion", "tipo", "dni", "agente", "materia"]
++        fallos = []
++        for url in destinos:
++            for valor in BASURA:
++                r = c.post(url, {k: valor for k in campos})
++                if r.status_code >= 500:
++                    fallos.append((url, valor, r.status_code))
++        self.assertEqual(fallos, [], f"POST con error 500: {fallos[:10]}")
++
++    def test_mes_fuera_de_rango_cae_al_mes_actual_y_no_genera_excel_invalido(self):
++        c = self.cliente(self.secretaria)
++        r = c.get(reverse("exportar_excel_mensual") + "?mes=13&anio=2026")
++        hoy = date.today()
++        self.assertEqual(r.status_code, 200)
++        self.assertIn(f"_2026_{hoy.month:02d}.xlsx", r["Content-Disposition"])
++
++    def test_utilidades_parse(self):
++        self.assertEqual(parse_int("7", 0, 1, 12), 7)
++        self.assertEqual(parse_int("abc", 5), 5)
++        self.assertEqual(parse_int("13", 5, 1, 12), 5)
++        self.assertEqual(parse_int(None, 9), 9)
++        self.assertEqual(parse_fecha("2026-02-28"), date(2026, 2, 28))
++        self.assertIsNone(parse_fecha("2026-02-30"))
++        self.assertEqual(parse_fecha("xx", date(2026, 1, 1)), date(2026, 1, 1))
++        req = RequestFactory().get("/", {"mes": "abc", "anio": "1"})
++        hoy = date.today()
++        self.assertEqual(parse_mes_anio(req), (hoy.month, hoy.year))
++
++
++# ===================================================================== P0-2
++class GrillaFranjasTests(BaseP0):
++    def test_grilla_no_cae_si_dia_semana_legacy_es_none(self):
++        Designacion.objects.filter(pk=self.desig.pk).update(dia_semana=None)
++        r = self.cliente(self.secretaria).get("/asistencia/?fecha=2026-11-09")
++        self.assertEqual(r.status_code, 200)
++
++    def test_catedra_de_dos_dias_aparece_en_ambos_dias(self):
++        for dia in ("Lunes", "Miércoles"):
++            HorarioDesignacion.objects.create(designacion=self.desig, dia_semana=dia, hora_inicio=time(18, 30), hora_fin=time(20, 30), horas_catedra=2)
++        c = self.cliente(self.secretaria)
++        for fecha in ("2026-11-09", "2026-11-11"):   # lunes y miércoles
++            r = c.get(f"/asistencia/?fecha={fecha}")
++            self.assertEqual(r.status_code, 200)
++            fila = next(f for f in r.context["filas"] if f["agente"].pk == self.agente.pk)
++            self.assertTrue(fila["tiene_catedra_hoy"], fecha)
++            self.assertEqual(fila["horas_hoy"], 2)
++        r = c.get("/asistencia/?fecha=2026-11-10")   # martes: sin cátedra
++        fila = next(f for f in r.context["filas"] if f["agente"].pk == self.agente.pk)
++        self.assertFalse(fila["tiene_catedra_hoy"])
++
++    def test_recepcion_formulario_usa_franjas_del_dia(self):
++        HorarioDesignacion.objects.create(designacion=self.desig, dia_semana="Miércoles", hora_inicio=time(18, 30), hora_fin=time(20, 30), horas_catedra=2)
++        r = self.cliente(self.secretaria).get(reverse("recepcion_formulario", args=[self.agente.pk, "2026-11-11"]))
++        self.assertEqual(r.status_code, 200)
++        self.assertEqual(len(r.context["catedras_hoy"]), 1)
++
++
++# ===================================================================== P0-3
++class RolesTests(BaseP0):
++    def setUp(self):
++        a, d, c = self.agente.pk, self.desig.pk, self.carrera.pk
++        self.operativas = [reverse("dashboard"), reverse("asistencia_diaria"), reverse("consultas"), reverse("alertas"),
++                           reverse("calendario"), reverse("agentes_list"), reverse("agente_detail", args=[a]),
++                           reverse("designaciones_list"), reverse("designacion_detail", args=[d]), reverse("suplencia_create"),
++                           reverse("recepcion_formulario", args=[a, "2026-03-03"])]
++        self.gestion = [reverse("procesamiento_mensual"), reverse("exportar_excel_mensual"), reverse("agente_create"),
++                        reverse("agente_edit", args=[a]), reverse("designacion_create"), reverse("designacion_edit", args=[d]),
++                        reverse("carreras_list"), reverse("carrera_create"), reverse("carrera_edit", args=[c]),
++                        reverse("materias_list"), reverse("materia_create"), reverse("licencias_list"), reverse("importar_csv")]
++        self.auditoria = [reverse("auditoria")]
++
++    def assertAcceso(self, usuario, urls, permitido):
++        c = self.cliente(usuario)
++        for url in urls:
++            codigo = c.get(url).status_code
++            if permitido:
++                self.assertEqual(codigo, 200, f"{usuario.username} debía entrar a {url}")
++            else:
++                self.assertEqual(codigo, 403, f"{usuario.username} NO debía entrar a {url}")
++
++    def test_bedelia(self):
++        self.assertAcceso(self.bedelia, self.operativas, True)
++        self.assertAcceso(self.bedelia, self.gestion + self.auditoria, False)
++
++    def test_secretaria(self):
++        self.assertAcceso(self.secretaria, self.operativas + self.gestion + self.auditoria, True)
++
++    def test_administracion_y_superusuario(self):
++        for u in (self.admin, self.superu):
++            self.assertAcceso(u, self.operativas + self.gestion + self.auditoria, True)
++
++    def test_usuario_sin_rol_no_accede_a_nada(self):
++        self.assertAcceso(self.sin_rol, self.operativas + self.gestion + self.auditoria, False)
++
++    def test_sin_sesion_redirige_al_login(self):
++        c = Client()
++        for url in self.operativas + self.gestion + self.auditoria:
++            r = c.get(url)
++            self.assertEqual(r.status_code, 302, url)
++            self.assertIn("/login", r["Location"])
++
++    def test_bedelia_no_puede_postear_acciones_de_gestion(self):
++        c = self.cliente(self.bedelia)
++        self.assertEqual(c.post(reverse("carrera_create"), {"codigo": "X", "nombre": "Y"}).status_code, 403)
++        self.assertEqual(c.post(reverse("procesamiento_mensual") + "?mes=3&anio=2026").status_code, 403)
++        self.assertEqual(c.post(reverse("calendario"), {"fecha": "2026-12-08", "descripcion": "X", "tipo": "FERIADO"}).status_code, 403)
++        self.assertFalse(Carrera.objects.filter(codigo="X").exists())
++
++    def test_menu_oculta_opciones_segun_rol(self):
++        html_bed = self.cliente(self.bedelia).get(reverse("dashboard")).content.decode()
++        self.assertNotIn(reverse("auditoria"), html_bed)
++        self.assertNotIn(reverse("carreras_list"), html_bed)
++        self.assertNotIn(reverse("procesamiento_mensual"), html_bed)
++        self.assertIn(reverse("asistencia_diaria"), html_bed)
++        html_sec = self.cliente(self.secretaria).get(reverse("dashboard")).content.decode()
++        self.assertIn(reverse("auditoria"), html_sec)
++        self.assertNotIn('href="/admin/"', html_sec)
++        html_adm = self.cliente(self.superu).get(reverse("dashboard")).content.decode()
++        self.assertIn('href="/admin/"', html_adm)
++
++    def test_pagina_403_amigable(self):
++        r = self.cliente(self.bedelia).get(reverse("auditoria"))
++        self.assertEqual(r.status_code, 403)
++        self.assertContains(r, "Acceso denegado", status_code=403)
++
++
++# ===================================================================== P0-4
++class BajasPorPostTests(BaseP0):
++    def test_get_a_las_bajas_devuelve_405_y_no_modifica_nada(self):
++        c = self.cliente(self.secretaria)
++        self.assertEqual(c.get(reverse("carrera_baja", args=[self.carrera.pk])).status_code, 405)
++        self.assertEqual(c.get(reverse("designacion_baja", args=[self.desig.pk])).status_code, 405)
++        self.carrera.refresh_from_db(); self.desig.refresh_from_db()
++        self.assertTrue(self.carrera.activo)
++        self.assertTrue(self.desig.activo)
++
++    def test_post_da_de_baja_logica_y_audita(self):
++        c = self.cliente(self.secretaria)
++        self.assertEqual(c.post(reverse("carrera_baja", args=[self.carrera.pk])).status_code, 302)
++        self.assertEqual(c.post(reverse("designacion_baja", args=[self.desig.pk])).status_code, 302)
++        self.carrera.refresh_from_db(); self.desig.refresh_from_db()
++        self.assertFalse(self.carrera.activo)
++        self.assertFalse(self.desig.activo)
++        self.assertTrue(Designacion.objects.filter(pk=self.desig.pk).exists())   # baja lógica, no física
++        self.assertTrue(Auditoria.objects.filter(accion="BAJA_LOGICA_CARRERA").exists())
++        self.assertTrue(Auditoria.objects.filter(accion="BAJA_LOGICA_DESIGNACION").exists())
++
++    def test_bedelia_no_puede_dar_de_baja(self):
++        c = self.cliente(self.bedelia)
++        self.assertEqual(c.post(reverse("carrera_baja", args=[self.carrera.pk])).status_code, 403)
++        self.assertEqual(c.post(reverse("designacion_baja", args=[self.desig.pk])).status_code, 403)
++
++    def test_baja_exige_token_csrf(self):
++        c = Client(enforce_csrf_checks=True, raise_request_exception=False)
++        c.force_login(self.secretaria)
++        self.assertEqual(c.post(reverse("carrera_baja", args=[self.carrera.pk])).status_code, 403)
++        self.carrera.refresh_from_db()
++        self.assertTrue(self.carrera.activo)
++
++    def test_redireccion_next_externa_es_ignorada(self):
++        c = self.cliente(self.secretaria)
++        r = c.post(reverse("designacion_baja", args=[self.desig.pk]), {"next": "https://evil.example/robo"})
++        self.assertEqual(r.status_code, 302)
++        self.assertEqual(r["Location"], reverse("designaciones_list"))
++        d2 = Designacion.objects.create(agente=self.agente, materia=self.materia, dia_semana="Martes", horas_catedra=2)
++        r = c.post(reverse("designacion_baja", args=[d2.pk]), {"next": "//evil.example"})
++        self.assertEqual(r["Location"], reverse("designaciones_list"))
++
++    def test_botones_de_baja_en_plantillas_son_formularios_post(self):
++        c = self.cliente(self.secretaria)
++        html = c.get(reverse("carreras_list")).content.decode()
++        self.assertIn(f'action="{reverse("carrera_baja", args=[self.carrera.pk])}"', html)
++        self.assertIn("csrfmiddlewaretoken", html)
++        self.assertNotIn(f'href="{reverse("carrera_baja", args=[self.carrera.pk])}"', html)
++
++
++# ===================================================================== P0-5
++class AuditoriaInmutableTests(BaseP0):
++    def setUp(self):
++        registrar_auditoria(self.secretaria, "PRUEBA", "detalle original", ip="10.0.0.1")
++        self.registro = Auditoria.objects.get(accion="PRUEBA")
++
++    def test_se_puede_agregar_pero_no_modificar(self):
++        self.registro.detalles = "alterado"
++        with self.assertRaises(AuditoriaInmutableError):
++            self.registro.save()
++        self.assertEqual(Auditoria.objects.get(pk=self.registro.pk).detalles, "detalle original")
++
++    def test_no_se_puede_borrar_un_registro(self):
++        with self.assertRaises(AuditoriaInmutableError):
++            self.registro.delete()
++        self.assertTrue(Auditoria.objects.filter(pk=self.registro.pk).exists())
++
++    def test_no_se_puede_modificar_ni_borrar_en_masa(self):
++        with self.assertRaises(AuditoriaInmutableError):
++            Auditoria.objects.all().update(detalles="x")
++        with self.assertRaises(AuditoriaInmutableError):
++            Auditoria.objects.all().delete()
++        with self.assertRaises(AuditoriaInmutableError):
++            Auditoria.objects.bulk_update([self.registro], ["detalles"])
++        self.assertEqual(Auditoria.objects.get(pk=self.registro.pk).detalles, "detalle original")
++
++    def test_borrar_un_usuario_conserva_la_bitacora(self):
++        self.secretaria.delete()
++        self.registro.refresh_from_db()
++        self.assertIsNone(self.registro.usuario)
++        self.assertEqual(self.registro.usuario_nombre, "sec")
++
++    def test_ip_no_se_puede_falsificar_con_x_forwarded_for(self):
++        req = RequestFactory().get("/", REMOTE_ADDR="192.168.1.10", HTTP_X_FORWARDED_FOR="6.6.6.6")
++        self.assertEqual(get_client_ip(req), "192.168.1.10")
++        with override_settings(TRUST_X_FORWARDED_FOR=True):
++            self.assertEqual(get_client_ip(req), "6.6.6.6")
++            req2 = RequestFactory().get("/", REMOTE_ADDR="192.168.1.10", HTTP_X_FORWARDED_FOR="no-es-ip")
++            self.assertIsNone(get_client_ip(req2))
+diff --git a/gestion/tests.py b/gestion/tests.py
+index 7d1a436..b5eb273 100644
+--- a/gestion/tests.py
++++ b/gestion/tests.py
+@@ -1,6 +1,6 @@
+ from django.test import TestCase
+ from django.core.exceptions import ValidationError
+-from django.contrib.auth.models import User
++from django.contrib.auth.models import User, Group
+ from django.core.files.uploadedfile import SimpleUploadedFile
+ from datetime import date, time
+ from io import BytesIO
+@@ -21,6 +21,8 @@ class ReglasNegocioSIGETTests(TestCase):
+     def setUp(self):
+         # Crear usuario de prueba
+         self.user = User.objects.create_user(username="testadmin", password="password123")
++        # RF-19: el usuario de pruebas opera con el rol Administración (acceso total)
++        self.user.groups.add(Group.objects.get_or_create(name="Administración")[0])
+ 
+         # Crear Carrera y Materias
+         self.carrera = Carrera.objects.create(codigo="TEC-DS", nombre="Tecnicatura Superior en Desarrollo de Software")
+@@ -1249,7 +1251,7 @@ class ReglasNegocioSIGETTests(TestCase):
+         self.assertIsNotNone(audit_edit)
+ 
+         # 3. Baja Lógica de Carrera
+-        resp_baja = self.client.get(f"/carreras/{carrera.pk}/baja/", follow=True)
++        resp_baja = self.client.post(f"/carreras/{carrera.pk}/baja/", follow=True)
+         self.assertEqual(resp_baja.status_code, 200)
+         carrera.refresh_from_db()
+         self.assertFalse(carrera.activo)
+@@ -1296,7 +1298,7 @@ class ReglasNegocioSIGETTests(TestCase):
+         )
+ 
+         # 1. Ejecutar baja lógica desde la vista /designaciones/<pk>/baja/
+-        resp = self.client.get(f"/designaciones/{desig.pk}/baja/", follow=True)
++        resp = self.client.post(f"/designaciones/{desig.pk}/baja/", follow=True)
+         self.assertEqual(resp.status_code, 200)
+ 
+         # 2. La designación DEBE seguir existiendo en la base de datos (RN-03: no borrado físico)
+diff --git a/gestion/utils.py b/gestion/utils.py
+new file mode 100644
+index 0000000..036f959
+--- /dev/null
++++ b/gestion/utils.py
+@@ -0,0 +1,73 @@
++"""Utilidades compartidas por las vistas de SIGET.
++
++Todas las funciones de lectura de parámetros son *tolerantes*: ante un valor
++inválido devuelven el valor por defecto en lugar de lanzar una excepción, para
++que ninguna URL con parámetros manipulados produzca un error 500.
++"""
++import ipaddress
++from datetime import date, datetime
++
++ANIO_MIN = 2000
++ANIO_MAX = 2100
++
++
++def parse_int(valor, default=None, minimo=None, maximo=None):
++    """Convierte ``valor`` a int. Devuelve ``default`` si no es un entero válido
++    o si queda fuera del rango [minimo, maximo]."""
++    try:
++        numero = int(str(valor).strip())
++    except (TypeError, ValueError):
++        return default
++    if minimo is not None and numero < minimo:
++        return default
++    if maximo is not None and numero > maximo:
++        return default
++    return numero
++
++
++ID_MAX = 2_147_483_647  # límite de un INTEGER de 32 bits (SQLite/MySQL)
++
++
++def parse_id(valor):
++    """Identificador numérico positivo y acotado, o None. Evita errores de
++    conversión y de desbordamiento (OverflowError) al filtrar por pk."""
++    return parse_int(valor, default=None, minimo=1, maximo=ID_MAX)
++
++
++def parse_fecha(valor, default=None):
++    """Convierte 'AAAA-MM-DD' a date. Devuelve ``default`` si es inválida
++    (por ejemplo '2026-02-30' o texto libre)."""
++    try:
++        return datetime.strptime(str(valor).strip(), "%Y-%m-%d").date()
++    except (TypeError, ValueError):
++        return default
++
++
++def parse_mes_anio(request, hoy=None):
++    """Lee ``mes`` y ``anio`` de GET (o POST) con validación de rango.
++
++    Devuelve (mes, anio) con mes en 1..12 y anio en 2000..2100; cualquier
++    valor ausente o inválido se reemplaza por el mes/año actual."""
++    hoy = hoy or date.today()
++    datos = request.GET if request.GET.get("mes") or request.GET.get("anio") else request.POST
++    mes = parse_int(datos.get("mes"), default=hoy.month, minimo=1, maximo=12)
++    anio = parse_int(datos.get("anio"), default=hoy.year, minimo=ANIO_MIN, maximo=ANIO_MAX)
++    return mes, anio
++
++
++def get_client_ip(request):
++    """IP del cliente para la bitácora de auditoría.
++
++    Por defecto usa REMOTE_ADDR (no falsificable por el cliente). Solo si el
++    despliegue está detrás de un proxy de confianza se activa
++    ``TRUST_X_FORWARDED_FOR = True`` en settings para leer X-Forwarded-For."""
++    from django.conf import settings
++    candidata = request.META.get("REMOTE_ADDR")
++    if getattr(settings, "TRUST_X_FORWARDED_FOR", False):
++        reenviada = request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
++        if reenviada:
++            candidata = reenviada
++    try:
++        return str(ipaddress.ip_address(candidata)) if candidata else None
++    except ValueError:
++        return None
+diff --git a/gestion/views.py b/gestion/views.py
+index fa2ec6b..bb355c4 100644
+--- a/gestion/views.py
++++ b/gestion/views.py
+@@ -1,8 +1,11 @@
+ from django.shortcuts import render, redirect, get_object_or_404
+ from django.contrib.auth.decorators import login_required
+ from django.contrib import messages
++from django.core.exceptions import PermissionDenied
+ from django.http import HttpResponse, JsonResponse
+ from django.core.paginator import Paginator
++from django.utils.http import url_has_allowed_host_and_scheme
++from django.views.decorators.http import require_POST
+ from django.db import transaction
+ from django.db.models import Count, Q, Min, Max
+ from django.utils import timezone
+@@ -10,6 +13,7 @@ from datetime import date, datetime, timedelta
+ from calendar import monthrange
+ import os
+ import json
++from types import SimpleNamespace
+ 
+ from .models import (
+     Agente, Carrera, Materia, Designacion, HorarioDesignacion, Suplencia,
+@@ -19,13 +23,15 @@ from .forms import (
+     AgenteForm, DesignacionForm, HorarioFormSet, SuplenciaForm, AsignarSuplenciaForm, CarreraForm, MateriaForm,
+     RecepcionFormularioFisicoForm, ImportarCSVForm
+ )
++from .permisos import rol_requerido, tiene_rol, GRUPO_SECRETARIA, GRUPO_ADMIN, ROLES_OPERATIVOS, ROLES_GESTION, ROLES_AUDITORIA
++from .utils import parse_int, parse_id, parse_fecha, parse_mes_anio, get_client_ip
+ from .services import (
+     ProcesadorMensualService, ExportadorExcelService,
+     ImportadorCSVService, CalculadorAlertasService, JustificacionService, registrar_auditoria,
+     HorarioService, DIAS_MAP
+ )
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def dashboard_view(request):
+     hoy = date.today()
+     mes_actual = hoy.month
+@@ -70,22 +76,18 @@ def dashboard_view(request):
+     return render(request, "gestion/dashboard.html", context)
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def asistencia_diaria_view(request):
+-    fecha_str = request.GET.get("fecha") or request.POST.get("fecha")
+-    if fecha_str:
+-        try:
+-            fecha_sel = datetime.strptime(fecha_str, "%Y-%m-%d").date()
+-        except ValueError:
+-            fecha_sel = date.today()
+-    else:
+-        fecha_sel = date.today()
++    fecha_sel = parse_fecha(request.GET.get("fecha") or request.POST.get("fecha"), default=date.today())
+ 
+     feriado_obj = Feriado.objects.filter(fecha=fecha_sel).first()
+ 
+     if request.method == "POST":
+         accion = request.POST.get("accion")
+-        agente_id = request.POST.get("agente_id")
++        agente_id = parse_id(request.POST.get("agente_id"))
++        if agente_id is None:
++            messages.error(request, "Solicitud inválida: falta o es incorrecto el docente seleccionado.")
++            return redirect(f"{request.path}?fecha={fecha_sel.strftime('%Y-%m-%d')}")
+         agente = get_object_or_404(Agente, pk=agente_id)
+ 
+         if accion == "justificar_modal" or request.POST.get("formulario_numero"):
+@@ -157,7 +159,7 @@ def asistencia_diaria_view(request):
+                     formulario_original=form_original,
+                     fecha_desde_original=fecha_d_orig,
+                     fecha_hasta_original=fecha_h_orig,
+-                    ip=request.META.get("REMOTE_ADDR")
++                    ip=get_client_ip(request)
+                 )
+             except ValueError as ve:
+                 messages.error(request, str(ve))
+@@ -224,7 +226,7 @@ def asistencia_diaria_view(request):
+                     usuario=request.user,
+                     accion="CAMBIO_ESTADO_ASISTENCIA",
+                     detalles=detalles_auditoria,
+-                    ip=request.META.get("REMOTE_ADDR")
++                    ip=get_client_ip(request)
+                 )
+ 
+             # Respuesta JSON para peticiones asíncronas (AJAX / Fetch)
+@@ -287,7 +289,7 @@ def asistencia_diaria_view(request):
+             return redirect(f"{request.path}?fecha={fecha_sel.strftime('%Y-%m-%d')}")
+ 
+     nombre_dia = DIAS_MAP.get(fecha_sel.weekday(), "")
+-    agentes = Agente.objects.filter(activo=True).prefetch_related("designaciones", "designaciones__materia").order_by("apellido", "nombre")
++    agentes = Agente.objects.filter(activo=True).prefetch_related("designaciones", "designaciones__materia", "designaciones__materia__carrera", "designaciones__horarios").order_by("apellido", "nombre")
+     novedades_dict = {n.agente_id: n for n in NovedadAsistencia.objects.filter(fecha=fecha_sel).select_related("tipo_licencia", "suplente")}
+ 
+     # Días de período y rangos reales de fechas para formularios físicos registrados
+@@ -336,8 +338,9 @@ def asistencia_diaria_view(request):
+     for ag in agentes:
+         nov = novedades_dict.get(ag.id)
+         estado_actual = nov.estado if nov else "PR"
+-        desigs_hoy = [d for d in ag.designaciones.all() if d.activo and d.dia_semana.lower() == nombre_dia.lower()]
+-        total_hs_hoy = sum(d.horas_catedra for d in desigs_hoy)
++        franjas_hoy = HorarioService.franjas_en_fecha_precargadas(ag, fecha_sel)
++        desigs_hoy = [SimpleNamespace(materia=f["materia"], horas_catedra=f["horas_catedra"]) for f in franjas_hoy]
++        total_hs_hoy = sum(f["horas_catedra"] for f in franjas_hoy)
+ 
+         dias_periodo = 1
+         fecha_desde_periodo = fecha_sel
+@@ -400,16 +403,15 @@ def asistencia_diaria_view(request):
+     return render(request, "gestion/asistencia_diaria.html", context)
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def recepcion_formulario_view(request, agente_id, fecha):
+     agente = get_object_or_404(Agente, pk=agente_id)
+-    try:
+-        fecha_obj = datetime.strptime(fecha, "%Y-%m-%d").date()
+-    except ValueError:
+-        fecha_obj = date.today()
++    fecha_obj = parse_fecha(fecha, default=date.today())
+ 
+-    nombre_dia = DIAS_MAP.get(fecha_obj.weekday(), "")
+-    catedras_hoy = agente.designaciones.filter(activo=True, dia_semana__iexact=nombre_dia).select_related("materia", "materia__carrera")
++    catedras_hoy = [
++        SimpleNamespace(materia=f["materia"], horas_catedra=f["horas_catedra"])
++        for f in HorarioService.obtener_franjas_docente_en_fecha(agente, fecha_obj)
++    ]
+ 
+     nov = NovedadAsistencia.objects.filter(agente=agente, fecha=fecha_obj).first()
+ 
+@@ -439,7 +441,7 @@ def recepcion_formulario_view(request, agente_id, fecha):
+                     adjunto=adjunto,
+                     usuario=request.user,
+                     formulario_original=f_orig,
+-                    ip=request.META.get("REMOTE_ADDR")
++                    ip=get_client_ip(request)
+                 )
+             except ValueError as ve:
+                 messages.error(request, str(ve))
+@@ -468,11 +470,9 @@ def recepcion_formulario_view(request, agente_id, fecha):
+     return render(request, "gestion/recepcion_formulario.html", context)
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def procesamiento_mensual_view(request):
+-    hoy = date.today()
+-    mes_sel = int(request.GET.get("mes", hoy.month))
+-    anio_sel = int(request.GET.get("anio", hoy.year))
++    mes_sel, anio_sel = parse_mes_anio(request)
+ 
+     if request.method == "POST":
+         res = ProcesadorMensualService.procesar_mes(mes=mes_sel, anio=anio_sel, usuario_responsable=request.user)
+@@ -513,11 +513,9 @@ def procesamiento_mensual_view(request):
+     return render(request, "gestion/procesamiento_mensual.html", context)
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def exportar_excel_mensual_view(request):
+-    hoy = date.today()
+-    mes = int(request.GET.get("mes", hoy.month))
+-    anio = int(request.GET.get("anio", hoy.year))
++    mes, anio = parse_mes_anio(request)
+ 
+     buffer = ExportadorExcelService.generar_reporte_mensual(mes=mes, anio=anio)
+     filename = f"Planilla_Estadistica_Oficial_{anio}_{mes:02d}.xlsx"
+@@ -526,7 +524,7 @@ def exportar_excel_mensual_view(request):
+         usuario=request.user,
+         accion="EXPORTACION_EXCEL_OFICIAL",
+         detalles=f"Descarga de planilla mensual oficial período {mes:02d}/{anio}.",
+-        ip=request.META.get("REMOTE_ADDR")
++        ip=get_client_ip(request)
+     )
+ 
+     response = HttpResponse(
+@@ -537,7 +535,7 @@ def exportar_excel_mensual_view(request):
+     return response
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def agentes_list_view(request):
+     q = request.GET.get("q", "").strip()
+     qs = Agente.objects.all().prefetch_related("designaciones")
+@@ -551,7 +549,7 @@ def agentes_list_view(request):
+     return render(request, "gestion/agentes_list.html", {"page_obj": page_obj, "q": q})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def agente_create_view(request):
+     if request.method == "POST":
+         form = AgenteForm(request.POST)
+@@ -561,7 +559,7 @@ def agente_create_view(request):
+                 usuario=request.user,
+                 accion="ALTA_AGENTE",
+                 detalles=f"Alta del agente {agente.nombre_completo} (DNI: {agente.dni}).",
+-                ip=request.META.get("REMOTE_ADDR")
++                ip=get_client_ip(request)
+             )
+             messages.success(request, f"Docente {agente.nombre_completo} registrado con éxito en el padrón institucional.")
+             return redirect("agentes_list")
+@@ -572,7 +570,7 @@ def agente_create_view(request):
+     return render(request, "gestion/agente_form.html", {"form": form, "titulo": "Registrar Nuevo Agente Docente"})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def agente_edit_view(request, pk):
+     agente = get_object_or_404(Agente, pk=pk)
+     if request.method == "POST":
+@@ -584,7 +582,7 @@ def agente_edit_view(request, pk):
+                 usuario=request.user,
+                 accion="MODIFICACION_AGENTE",
+                 detalles=f"Modificación del agente {agente.nombre_completo} (DNI: {agente.dni}, Estado: {estado_txt}).",
+-                ip=request.META.get("REMOTE_ADDR")
++                ip=get_client_ip(request)
+             )
+             if agente.activo:
+                 messages.success(request, f"Docente {agente.nombre_completo} actualizado correctamente (Activo en planta institucional).")
+@@ -598,7 +596,7 @@ def agente_edit_view(request, pk):
+     return render(request, "gestion/agente_form.html", {"form": form, "titulo": f"Modificar Agente: {agente.nombre_completo}"})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def agente_detail_view(request, pk):
+     agente = get_object_or_404(Agente, pk=pk)
+     designaciones = agente.designaciones.filter(activo=True).select_related("materia", "materia__carrera").prefetch_related("horarios")
+@@ -607,21 +605,8 @@ def agente_detail_view(request, pk):
+     hoy = timezone.localdate() if hasattr(timezone, "localdate") else date.today()
+ 
+     # 1. Selector de período: Mes y Año (por defecto mes y año actual)
+-    try:
+-        mes_sel = int(request.GET.get("mes", hoy.month))
+-        if not (1 <= mes_sel <= 12):
+-            mes_sel = hoy.month
+-    except (ValueError, TypeError):
+-        mes_sel = hoy.month
+-
+-    try:
+-        anio_sel = int(request.GET.get("anio", hoy.year))
+-        if not (2000 <= anio_sel <= 2100):
+-            anio_sel = hoy.year
+-    except (ValueError, TypeError):
+-        anio_sel = hoy.year
+-
+-    # Rango de fechas mensual: date(anio, mes, 1) hasta último día del mes
++    mes_sel, anio_sel = parse_mes_anio(request, hoy)
++
+     _, ultimo_dia = monthrange(anio_sel, mes_sel)
+     fecha_inicio_mes = date(anio_sel, mes_sel, 1)
+     fecha_fin_mes = date(anio_sel, mes_sel, ultimo_dia)
+@@ -671,7 +656,7 @@ def agente_detail_view(request, pk):
+     })
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def designaciones_list_view(request):
+     q = request.GET.get("q", "").strip()
+     qs = Designacion.objects.select_related(
+@@ -700,10 +685,10 @@ def designaciones_list_view(request):
+     return render(request, "gestion/designaciones_list.html", {"page_obj": page_obj, "q": q})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def designacion_create_view(request):
+-    agente_id = request.GET.get("agente_id")
+-    materia_id = request.GET.get("materia_id")
++    agente_id = parse_id(request.GET.get("agente_id"))
++    materia_id = parse_id(request.GET.get("materia_id"))
+     initial = {}
+     if agente_id:
+         initial["agente"] = agente_id
+@@ -715,8 +700,8 @@ def designacion_create_view(request):
+         desig_dummy = Designacion()
+         horario_formset = HorarioFormSet(request.POST, instance=desig_dummy)
+         
+-        agente_sel_id = request.POST.get("agente")
+-        materia_sel_id = request.POST.get("materia")
++        agente_sel_id = parse_id(request.POST.get("agente"))
++        materia_sel_id = parse_id(request.POST.get("materia"))
+         suplencia_form = SuplenciaForm(
+             request.POST,
+             prefix="suplencia",
+@@ -811,7 +796,7 @@ def designacion_create_view(request):
+                         usuario=request.user,
+                         accion="ALTA_DESIGNACION",
+                         detalles=f"Cátedra asignada a {desig.agente.nombre_completo}: {desig.materia.nombre} ({desig.resumen_horarios or 'Sin horarios'}). Revista: {desig.situacion_revista}.",
+-                        ip=request.META.get("REMOTE_ADDR")
++                        ip=get_client_ip(request)
+                     )
+ 
+                 messages.success(request, f"Designación creada con éxito para {desig.agente.nombre_completo}.")
+@@ -829,10 +814,10 @@ def designacion_create_view(request):
+     })
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def suplencia_create_view(request):
+-    agente_preseleccionado_id = request.GET.get("agente_id")
+-    designacion_preseleccionada_id = request.GET.get("designacion_id")
++    agente_preseleccionado_id = parse_id(request.GET.get("agente_id"))
++    designacion_preseleccionada_id = parse_id(request.GET.get("designacion_id"))
+ 
+     if request.method == "POST":
+         form = AsignarSuplenciaForm(request.POST)
+@@ -909,7 +894,7 @@ def suplencia_create_view(request):
+                         f"({designacion_cubierta.materia.carrera.codigo}) con {nueva_desig.total_horas_semanales} hs semanales. "
+                         f"Vigencia: {str_desde} al {str_hasta}. Instrumento: {instrumento_legal or 'S/I'}."
+                     ),
+-                    ip=request.META.get("REMOTE_ADDR")
++                    ip=get_client_ip(request)
+                 )
+ 
+             messages.success(
+@@ -975,7 +960,7 @@ def suplencia_create_view(request):
+     })
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def designacion_edit_view(request, pk):
+     desig = get_object_or_404(Designacion, pk=pk)
+     suplencia_actual = desig.suplencia_activa
+@@ -1073,7 +1058,7 @@ def designacion_edit_view(request, pk):
+                         usuario=request.user,
+                         accion="MODIFICACION_DESIGNACION",
+                         detalles=f"Designación ID {desig.id} actualizada para {desig.agente.nombre_completo} ({desig.materia.nombre}).",
+-                        ip=request.META.get("REMOTE_ADDR")
++                        ip=get_client_ip(request)
+                     )
+ 
+                 messages.success(request, f"Designación de {desig.agente.nombre_completo} actualizada con éxito.")
+@@ -1097,7 +1082,7 @@ def designacion_edit_view(request, pk):
+     })
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def designacion_detail_view(request, pk):
+     desig = get_object_or_404(
+         Designacion.objects.select_related("agente", "materia", "materia__carrera"),
+@@ -1122,7 +1107,8 @@ def designacion_detail_view(request, pk):
+     })
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
++@require_POST
+ def designacion_baja_view(request, pk):
+     desig = get_object_or_404(Designacion, pk=pk)
+     desig.delete()
+@@ -1131,22 +1117,22 @@ def designacion_baja_view(request, pk):
+         usuario=request.user,
+         accion="BAJA_LOGICA_DESIGNACION",
+         detalles=f"Baja lógica de designación ID {desig.id} ({desig.materia.nombre}) para {desig.agente.nombre_completo} conforme a RN-03.",
+-        ip=request.META.get("REMOTE_ADDR")
++        ip=get_client_ip(request)
+     )
+     messages.warning(request, f"Se ha registrado la baja lógica (pase a histórico) de la cátedra de {desig.agente.nombre_completo} conforme a RN-03.")
+-    next_url = request.POST.get("next") or request.GET.get("next")
+-    if next_url and next_url.startswith("/"):
++    next_url = request.POST.get("next")
++    if next_url and url_has_allowed_host_and_scheme(next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
+         return redirect(next_url)
+     return redirect("designaciones_list")
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def carreras_list_view(request):
+     carreras = Carrera.objects.all().prefetch_related("materias")
+     return render(request, "gestion/carreras_list.html", {"carreras": carreras})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def carrera_create_view(request):
+     if request.method == "POST":
+         form = CarreraForm(request.POST)
+@@ -1156,7 +1142,7 @@ def carrera_create_view(request):
+                 usuario=request.user,
+                 accion="ALTA_CARRERA",
+                 detalles=f"Alta de carrera '{c.nombre}' (Código: {c.codigo}, Res: {c.resolucion or 'S/R'}) conforme a RF-05.",
+-                ip=request.META.get("REMOTE_ADDR")
++                ip=get_client_ip(request)
+             )
+             messages.success(request, f"Carrera '{c.nombre}' creada exitosamente.")
+             return redirect("carreras_list")
+@@ -1167,7 +1153,7 @@ def carrera_create_view(request):
+     return render(request, "gestion/carrera_form.html", {"form": form})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def carrera_edit_view(request, pk):
+     carrera = get_object_or_404(Carrera, pk=pk)
+     if request.method == "POST":
+@@ -1178,7 +1164,7 @@ def carrera_edit_view(request, pk):
+                 usuario=request.user,
+                 accion="MODIFICACION_CARRERA",
+                 detalles=f"Modificación de carrera '{c.nombre}' (Código: {c.codigo}, Res: {c.resolucion or 'S/R'}) conforme a RF-05.",
+-                ip=request.META.get("REMOTE_ADDR")
++                ip=get_client_ip(request)
+             )
+             messages.success(request, f"Carrera '{c.nombre}' actualizada exitosamente.")
+             return redirect("carreras_list")
+@@ -1189,7 +1175,8 @@ def carrera_edit_view(request, pk):
+     return render(request, "gestion/carrera_form.html", {"form": form, "carrera": carrera})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
++@require_POST
+ def carrera_baja_view(request, pk):
+     carrera = get_object_or_404(Carrera, pk=pk)
+     carrera.activo = False
+@@ -1198,20 +1185,15 @@ def carrera_baja_view(request, pk):
+         usuario=request.user,
+         accion="BAJA_LOGICA_CARRERA",
+         detalles=f"Baja lógica de carrera '{carrera.nombre}' (Código: {carrera.codigo}) conforme a RF-05 y RN-03.",
+-        ip=request.META.get("REMOTE_ADDR")
++        ip=get_client_ip(request)
+     )
+     messages.warning(request, f"Se ha registrado la baja lógica (pase a histórico) de la carrera '{carrera.nombre}'.")
+     return redirect("carreras_list")
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def alertas_view(request):
+-    anio_str = request.GET.get("anio")
+-    hoy = date.today()
+-    try:
+-        anio = int(anio_str) if anio_str else hoy.year
+-    except ValueError:
+-        anio = hoy.year
++    anio = parse_int(request.GET.get("anio"), default=date.today().year, minimo=2000, maximo=2100)
+ 
+     alertas = CalculadorAlertasService.obtener_alertas_docentes(anio=anio)
+ 
+@@ -1239,15 +1221,10 @@ def alertas_view(request):
+     })
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def calendario_view(request):
+     hoy = date.today()
+-    try:
+-        mes = int(request.GET.get("mes", hoy.month))
+-        anio = int(request.GET.get("anio", hoy.year))
+-    except (ValueError, TypeError):
+-        mes = hoy.month
+-        anio = hoy.year
++    mes, anio = parse_mes_anio(request, hoy)
+ 
+     if mes < 1:
+         mes = 12
+@@ -1273,6 +1250,8 @@ def calendario_view(request):
+ 
+     # Alta opcional de feriado/día inhábil
+     if request.method == "POST":
++        if not tiene_rol(request.user, *ROLES_GESTION):
++            raise PermissionDenied("Solo Secretaría o Administración pueden modificar el calendario.")
+         fecha_str = request.POST.get("fecha")
+         descripcion = request.POST.get("descripcion", "").strip()
+         tipo = request.POST.get("tipo", "FERIADO")
+@@ -1287,7 +1266,7 @@ def calendario_view(request):
+                     usuario=request.user,
+                     accion="ALTA_FERIADO" if created else "MODIFICACION_FERIADO",
+                     detalles=f"Registro en Calendario Escolar (RF-10): {f_date.strftime('%d/%m/%Y')} - {descripcion} ({tipo})",
+-                    ip=request.META.get("REMOTE_ADDR")
++                    ip=get_client_ip(request)
+                 )
+                 messages.success(request, f"Fecha {f_date.strftime('%d/%m/%Y')} registrada en el calendario escolar exitosamente.")
+                 return redirect(f"{request.path}?mes={f_date.month}&anio={f_date.year}")
+@@ -1316,13 +1295,13 @@ def calendario_view(request):
+     })
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def materias_list_view(request):
+     materias = Materia.objects.select_related("carrera").all()
+     return render(request, "gestion/materias_list.html", {"materias": materias})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def materia_create_view(request):
+     if request.method == "POST":
+         form = MateriaForm(request.POST)
+@@ -1332,7 +1311,7 @@ def materia_create_view(request):
+                 usuario=request.user,
+                 accion="ALTA_MATERIA",
+                 detalles=f"Alta del espacio curricular '{m.nombre}' (Código: {m.codigo}) en carrera '{m.carrera.nombre}'.",
+-                ip=request.META.get("REMOTE_ADDR")
++                ip=get_client_ip(request)
+             )
+             messages.success(request, f"Materia {m.nombre} agregada.")
+             return redirect("materias_list")
+@@ -1341,13 +1320,13 @@ def materia_create_view(request):
+     return render(request, "gestion/materia_form.html", {"form": form})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def licencias_list_view(request):
+     licencias = TipoLicencia.objects.all().order_by("hoja", "articulo")
+     return render(request, "gestion/licencias_list.html", {"licencias": licencias})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_GESTION)
+ def importar_csv_view(request):
+     res = None
+     if request.method == "POST":
+@@ -1429,18 +1408,18 @@ def importar_csv_view(request):
+     return render(request, "gestion/importar_csv.html", {"form": form, "resultado": res})
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_OPERATIVOS)
+ def consultas_view(request):
+     anio_actual = date.today().year
+-    mes = request.GET.get("mes")
+-    agente_id = request.GET.get("agente_id")
++    mes = parse_int(request.GET.get("mes"), minimo=1, maximo=12)
++    agente_id = parse_id(request.GET.get("agente_id"))
+     estado = request.GET.get("estado")
+-    materia_id = request.GET.get("materia_id")
++    materia_id = parse_id(request.GET.get("materia_id"))
+ 
+     qs = NovedadAsistencia.objects.select_related("agente", "tipo_licencia", "suplente").all()
+ 
+     if mes:
+-        qs = qs.filter(fecha__month=int(mes))
++        qs = qs.filter(fecha__month=mes)
+     if agente_id:
+         qs = qs.filter(agente_id=agente_id)
+     if estado:
+@@ -1469,15 +1448,15 @@ def consultas_view(request):
+         "agentes_select": agentes_select,
+         "materias_select": materias_select,
+         "meses_choices": meses_choices,
+-        "filtro_mes": mes,
+-        "filtro_agente": agente_id,
++        "filtro_mes": str(mes) if mes else "",
++        "filtro_agente": str(agente_id) if agente_id else "",
+         "filtro_estado": estado,
+-        "filtro_materia": materia_id,
++        "filtro_materia": str(materia_id) if materia_id else "",
+     }
+     return render(request, "gestion/consultas.html", context)
+ 
+ 
+-@login_required
++@rol_requerido(*ROLES_AUDITORIA)
+ def auditoria_view(request):
+     qs = Auditoria.objects.all().order_by("-timestamp")
+     q = request.GET.get("q", "").strip()
+diff --git a/siget_project/settings.py b/siget_project/settings.py
+index d9bf16e..1d622f9 100644
+--- a/siget_project/settings.py
++++ b/siget_project/settings.py
+@@ -61,6 +61,7 @@ TEMPLATES = [
+                 'django.template.context_processors.request',
+                 'django.contrib.auth.context_processors.auth',
+                 'django.contrib.messages.context_processors.messages',
++                'gestion.context_processors.roles',
+             ],
+         },
+     },
+diff --git a/templates/403.html b/templates/403.html
+new file mode 100644
+index 0000000..1d3aece
+--- /dev/null
++++ b/templates/403.html
+@@ -0,0 +1,10 @@
++{% extends "base.html" %}
++{% block title %}Acceso denegado{% endblock %}
++{% block content %}
++<div class="container py-5 text-center">
++    <i class="bi bi-shield-lock-fill display-3 text-secondary"></i>
++    <h1 class="h3 fw-bold mt-3">403 · Acceso denegado</h1>
++    <p class="text-muted mx-auto" style="max-width: 520px;">Tu rol no tiene permiso para ver esta pantalla. Si creés que es un error, consultá con Secretaría o Administración.</p>
++    <a href="/" class="btn btn-primary mt-2"><i class="bi bi-house-fill me-1"></i> Volver al inicio</a>
++</div>
++{% endblock %}
+diff --git a/templates/404.html b/templates/404.html
+new file mode 100644
+index 0000000..b2ed00a
+--- /dev/null
++++ b/templates/404.html
+@@ -0,0 +1,10 @@
++{% extends "base.html" %}
++{% block title %}Página no encontrada{% endblock %}
++{% block content %}
++<div class="container py-5 text-center">
++    <i class="bi bi-search display-3 text-secondary"></i>
++    <h1 class="h3 fw-bold mt-3">404 · Página no encontrada</h1>
++    <p class="text-muted mx-auto" style="max-width: 520px;">La dirección que buscás no existe o el registro fue dado de baja.</p>
++    <a href="/" class="btn btn-primary mt-2"><i class="bi bi-house-fill me-1"></i> Volver al inicio</a>
++</div>
++{% endblock %}
+diff --git a/templates/500.html b/templates/500.html
+new file mode 100644
+index 0000000..da53f90
+--- /dev/null
++++ b/templates/500.html
+@@ -0,0 +1,21 @@
++<!DOCTYPE html>
++<html lang="es">
++<head>
++    <meta charset="UTF-8">
++    <meta name="viewport" content="width=device-width, initial-scale=1.0">
++    <title>Error interno - SIGET</title>
++    <style>
++        body { font-family: "Segoe UI", system-ui, sans-serif; background: #F4F6F9; color: #212529; margin: 0; }
++        .caja { max-width: 520px; margin: 12vh auto; background: #fff; border: 1px solid #E2E8F0; border-radius: 10px; padding: 2rem; text-align: center; }
++        h1 { color: #17365D; font-size: 1.4rem; }
++        a { display: inline-block; margin-top: 1rem; background: #17365D; color: #fff; padding: .5rem 1rem; border-radius: 6px; text-decoration: none; }
++    </style>
++</head>
++<body>
++    <div class="caja">
++        <h1>500 · Error interno</h1>
++        <p>Ocurrió un problema inesperado. Volvé al inicio e intentá de nuevo; si se repite, avisá a Administración.</p>
++        <a href="/">Volver al inicio</a>
++    </div>
++</body>
++</html>
+diff --git a/templates/base.html b/templates/base.html
+index e7adc4d..7136843 100644
+--- a/templates/base.html
++++ b/templates/base.html
+@@ -415,16 +415,16 @@
+                                     <i class="bi bi-journal-bookmark-fill"></i> Designaciones y Horarios
+                                 </a>
+                             </li>
+-                            <li>
++                            {% if puede_gestionar %}<li>
+                                 <a class="sub-link {% if request.resolver_match.url_name == 'agente_create' %}active{% endif %}" href="{% url 'agente_create' %}">
+                                     <i class="bi bi-person-plus-fill"></i> Nuevo Docente
+                                 </a>
+-                            </li>
+-                            <li>
++                            </li>{% endif %}
++                            {% if puede_gestionar %}<li>
+                                 <a class="sub-link {% if request.resolver_match.url_name == 'designacion_create' %}active{% endif %}" href="{% url 'designacion_create' %}">
+                                     <i class="bi bi-plus-circle-fill"></i> Designar Cátedra (Tope 30 hs)
+                                 </a>
+-                            </li>
++                            </li>{% endif %}
+                             <li>
+                                 <a class="sub-link {% if request.resolver_match.url_name == 'suplencia_create' %}active{% endif %}" href="{% url 'suplencia_create' %}">
+                                     <i class="bi bi-person-badge-fill"></i> Designar Suplencia
+@@ -442,12 +442,12 @@
+                     </li>
+ 
+                     <!-- Planillas Mensuales (IL-01, IL-02, procesamiento mensual, horas afectadas) -->
+-                    <li class="nav-item">
++                    {% if puede_gestionar %}<li class="nav-item">
+                         <a class="sidebar-link {% if request.resolver_match.url_name == 'procesamiento_mensual' %}active{% endif %}" href="{% url 'procesamiento_mensual' %}">
+                             <i class="bi bi-file-earmark-spreadsheet-fill text-success"></i>
+                             <span>Planillas Mensuales</span>
+                         </a>
+-                    </li>
++                    </li>{% endif %}
+ 
+                     <!-- Consultas (por docente, DNI, período, estado, materia, historial) -->
+                     <li class="nav-item">
+@@ -465,7 +465,7 @@
+                         </a>
+                     </li>
+ 
+-                    <!-- Catálogos (ABMC de Carreras, Espacios curriculares, Licencias) -->
++                    {% if puede_gestionar %}<!-- Catálogos (ABMC de Carreras, Espacios curriculares, Licencias) -->
+                     <li class="nav-item">
+                         <div class="sidebar-section-title">
+                             <i class="bi bi-collection-fill text-secondary"></i>
+@@ -488,7 +488,7 @@
+                                 </a>
+                             </li>
+                         </ul>
+-                    </li>
++                    </li>{% endif %}
+ 
+                     <!-- Calendario (feriados, asuetos y días no laborables según RF-10) -->
+                     <li class="nav-item">
+@@ -498,30 +498,30 @@
+                         </a>
+                     </li>
+ 
+-                    <!-- Administración (Usuarios, Importación CSV y Auditoría según RF-06, RF-19 y RF-20) -->
++                    {% if puede_gestionar or puede_auditar %}<!-- Administración (Usuarios, Importación CSV y Auditoría según RF-06, RF-19 y RF-20) -->
+                     <li class="nav-item">
+                         <div class="sidebar-section-title">
+                             <i class="bi bi-gear-fill text-light"></i>
+                             <span>Administración</span>
+                         </div>
+                         <ul class="sub-menu">
+-                            <li>
++                            {% if es_administracion %}<li>
+                                 <a class="sub-link" href="/admin/" target="_blank">
+                                     <i class="bi bi-shield-lock-fill"></i> Usuarios y Permisos (RF-19)
+                                 </a>
+-                            </li>
+-                            <li>
++                            </li>{% endif %}
++                            {% if puede_gestionar %}<li>
+                                 <a class="sub-link {% if request.resolver_match.url_name == 'importar_csv' %}active{% endif %}" href="{% url 'importar_csv' %}">
+                                     <i class="bi bi-file-earmark-arrow-up-fill"></i> Importar CSV (RF-06)
+                                 </a>
+-                            </li>
+-                            <li>
++                            </li>{% endif %}
++                            {% if puede_auditar %}<li>
+                                 <a class="sub-link {% if request.resolver_match.url_name == 'auditoria' %}active{% endif %}" href="{% url 'auditoria' %}">
+                                     <i class="bi bi-shield-check"></i> Auditoría (RF-20)
+                                 </a>
+-                            </li>
++                            </li>{% endif %}
+                         </ul>
+-                    </li>
++                    </li>{% endif %}
+                 </ul>
+             </nav>
+ 
+diff --git a/templates/gestion/agente_detail.html b/templates/gestion/agente_detail.html
+index 4274581..c48c449 100644
+--- a/templates/gestion/agente_detail.html
++++ b/templates/gestion/agente_detail.html
+@@ -134,9 +134,9 @@
+                                     <a href="{% url 'designacion_edit' pk=d.pk %}" class="btn btn-outline-secondary btn-sm" title="Editar">
+                                         <i class="bi bi-pencil"></i>
+                                     </a>
+-                                    <a href="{% url 'designacion_baja' pk=d.pk %}?next={% url 'agente_detail' pk=agente.pk %}" class="btn btn-outline-danger btn-sm" title="Dar de baja (Baja lógica RN-03)" onclick="return confirm('¿Confirma dar de baja lógica esta designación? Pasará a histórico sin borrarse de la base.')">
++                                    <form method="post" action="{% url 'designacion_baja' pk=d.pk %}" class="d-inline" onsubmit="return confirm('¿Confirma dar de baja lógica esta designación? Pasará a histórico sin borrarse de la base.')">{% csrf_token %}<input type="hidden" name="next" value="{% url 'agente_detail' pk=agente.pk %}"><button type="submit" class="btn btn-outline-danger btn-sm" title="Dar de baja (Baja lógica RN-03)">
+                                         <i class="bi bi-trash"></i>
+-                                    </a>
++                                    </button></form>
+                                 </div>
+                             </td>
+                         </tr>
+diff --git a/templates/gestion/carreras_list.html b/templates/gestion/carreras_list.html
+index 823368d..4a45a7b 100644
+--- a/templates/gestion/carreras_list.html
++++ b/templates/gestion/carreras_list.html
+@@ -49,9 +49,9 @@
+                         <i class="bi bi-pencil-square me-1"></i> Editar
+                     </a>
+                     {% if c.activo %}
+-                    <a href="{% url 'carrera_baja' c.pk %}" class="btn btn-sm btn-outline-secondary" title="Pase a Histórico (Baja Lógica RN-03)" onclick="return confirm('¿Confirma dar de baja lógica esta carrera? Pasará a histórico sin borrarse de la base.')">
++                    <form method="post" action="{% url 'carrera_baja' c.pk %}" class="d-inline" onsubmit="return confirm('¿Confirma dar de baja lógica esta carrera? Pasará a histórico sin borrarse de la base.')">{% csrf_token %}<button type="submit" class="btn btn-sm btn-outline-secondary" title="Pase a Histórico (Baja Lógica RN-03)">
+                         <i class="bi bi-archive"></i>
+-                    </a>
++                    </button></form>
+                     {% endif %}
+                 </div>
+                 <a href="{% url 'materias_list' %}" class="btn btn-sm btn-outline-dark">
+diff --git a/templates/gestion/dashboard.html b/templates/gestion/dashboard.html
+index fa92bd9..a2bcbf2 100644
+--- a/templates/gestion/dashboard.html
++++ b/templates/gestion/dashboard.html
+@@ -30,9 +30,9 @@
+                 <a href="{% url 'consultas' %}" class="btn btn-outline-secondary btn-sm d-flex align-items-center gap-1 py-2">
+                     <i class="bi bi-search"></i> Consultas
+                 </a>
+-                <a href="{% url 'exportar_excel_mensual' %}" class="btn btn-success btn-sm d-flex align-items-center gap-1 py-2 shadow-sm" title="Descargar planilla oficial mensual">
++                {% if puede_gestionar %}<a href="{% url 'exportar_excel_mensual' %}" class="btn btn-success btn-sm d-flex align-items-center gap-1 py-2 shadow-sm" title="Descargar planilla oficial mensual">
+                     <i class="bi bi-file-earmark-excel-fill"></i> Planilla Excel
+-                </a>
++                </a>{% endif %}
+             </div>
+         </div>
+     </div>
+@@ -104,7 +104,7 @@
+                         </a>
+                     </div>
+ 
+-                    <div class="col-sm-6">
++                    {% if puede_gestionar %}<div class="col-sm-6">
+                         <a href="{% url 'procesamiento_mensual' %}" class="card p-3 h-100 text-decoration-none border shadow-none bg-light bg-opacity-50 hover-shadow transition">
+                             <div class="d-flex align-items-center gap-3">
+                                 <div class="p-3 rounded text-white fs-4" style="background-color: var(--ies-secondary);">
+@@ -116,7 +116,7 @@
+                                 </div>
+                             </div>
+                         </a>
+-                    </div>
++                    </div>{% endif %}
+ 
+                     <div class="col-sm-6">
+                         <a href="{% url 'agentes_list' %}" class="card p-3 h-100 text-decoration-none border shadow-none bg-light bg-opacity-50 hover-shadow transition">
+@@ -153,9 +153,9 @@
+                         <span class="text-dark small fw-bold text-uppercase">
+                             <i class="bi bi-clock-history text-primary me-1"></i>Estado de Planillas del Mes ({{ mes_actual }}/{{ anio_actual }})
+                         </span>
+-                        <a href="{% url 'procesamiento_mensual' %}" class="btn btn-outline-primary btn-sm py-0 px-2" style="font-size: 0.78rem;">
++                        {% if puede_gestionar %}<a href="{% url 'procesamiento_mensual' %}" class="btn btn-outline-primary btn-sm py-0 px-2" style="font-size: 0.78rem;">
+                             Procesar Cuadros
+-                        </a>
++                        </a>{% endif %}
+                     </div>
+                     <div class="row g-2 text-center">
+                         <div class="col-6">
+@@ -245,6 +245,7 @@
+     </div>
+ </div>
+ 
++{% if puede_auditar %}
+ <!-- AUDITORÍA RECIENTE Y TRAZABILIDAD (RF-20) -->
+ <div class="card shadow-sm border-0 bg-white">
+     <div class="card-header py-3 d-flex justify-content-between align-items-center">
+@@ -288,4 +289,5 @@
+         </div>
+     </div>
+ </div>
++{% endif %}
+ {% endblock %}
+diff --git a/templates/gestion/designacion_detail.html b/templates/gestion/designacion_detail.html
+index f3b3a54..fa752ed 100644
+--- a/templates/gestion/designacion_detail.html
++++ b/templates/gestion/designacion_detail.html
+@@ -29,9 +29,9 @@
+                 <i class="bi bi-pencil-fill me-1"></i>Editar Designación
+             </a>
+             {% if desig.activo %}
+-            <a href="{% url 'designacion_baja' pk=desig.pk %}?next={% url 'designacion_detail' pk=desig.pk %}" class="btn btn-outline-danger btn-sm" title="Dar de baja (Baja lógica RN-03)" onclick="return confirm('¿Confirma dar de baja lógica esta designación? Pasará a estado histórico sin eliminarse de la base de datos (RN-03).')">
++            <form method="post" action="{% url 'designacion_baja' pk=desig.pk %}" class="d-inline" onsubmit="return confirm('¿Confirma dar de baja lógica esta designación? Pasará a estado histórico sin eliminarse de la base de datos (RN-03).')">{% csrf_token %}<input type="hidden" name="next" value="{% url 'designacion_detail' pk=desig.pk %}"><button type="submit" class="btn btn-outline-danger btn-sm" title="Dar de baja (Baja lógica RN-03)">
+                 <i class="bi bi-trash me-1"></i>Dar de Baja
+-            </a>
++            </button></form>
+             {% endif %}
+         </div>
+     </div>
+diff --git a/templates/gestion/designacion_form.html b/templates/gestion/designacion_form.html
+index 9561a12..978f704 100644
+--- a/templates/gestion/designacion_form.html
++++ b/templates/gestion/designacion_form.html
+@@ -299,9 +299,9 @@
+                 <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                     <div>
+                         {% if form.instance.pk and form.instance.activo %}
+-                        <a href="{% url 'designacion_baja' pk=form.instance.pk %}" class="btn btn-outline-danger btn-sm" onclick="return confirm('¿Confirma dar de baja lógica esta designación? Pasará a estado histórico sin borrarse de la base de datos (RN-03).')">
++                        <form method="post" action="{% url 'designacion_baja' pk=form.instance.pk %}" class="d-inline" onsubmit="return confirm('¿Confirma dar de baja lógica esta designación? Pasará a estado histórico sin borrarse de la base de datos (RN-03).')">{% csrf_token %}<button type="submit" class="btn btn-outline-danger btn-sm">
+                             <i class="bi bi-trash me-1"></i>Dar de Baja (Pase a Histórico)
+-                        </a>
++                        </button></form>
+                         {% endif %}
+                     </div>
+                     <div class="d-flex gap-2">
+diff --git a/templates/gestion/designaciones_list.html b/templates/gestion/designaciones_list.html
+index 7b03650..244c34b 100644
+--- a/templates/gestion/designaciones_list.html
++++ b/templates/gestion/designaciones_list.html
+@@ -194,9 +194,9 @@
+                                 <i class="bi bi-pencil"></i>
+                             </a>
+                             {% if d.activo %}
+-                            <a href="{% url 'designacion_baja' pk=d.pk %}" class="btn btn-outline-danger" title="Dar de baja (Baja lógica RN-03)" onclick="return confirm('¿Confirma dar de baja lógica esta designación? Pasará a histórico sin borrarse de la base de datos (RN-03).')">
++                            <form method="post" action="{% url 'designacion_baja' pk=d.pk %}" class="d-inline" onsubmit="return confirm('¿Confirma dar de baja lógica esta designación? Pasará a histórico sin borrarse de la base de datos (RN-03).')">{% csrf_token %}<button type="submit" class="btn btn-outline-danger" title="Dar de baja (Baja lógica RN-03)">
+                                 <i class="bi bi-trash"></i>
+-                            </a>
++                            </button></form>
+                             {% endif %}
+                         </div>
+                     </td>

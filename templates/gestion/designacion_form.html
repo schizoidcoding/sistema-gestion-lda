@@ -76,8 +76,12 @@
                             {% endif %}
                         </div>
                         <div class="col-md-4">
-                            <label class="form-label text-dark small fw-bold">Cargo o Código</label>
+                            <label class="form-label text-dark small fw-bold">Cargo</label>
+                            {{ form.cargo }}
+                            {% if form.cargo.errors %}<div class="text-danger small mt-1">{{ form.cargo.errors }}</div>{% endif %}
+                            <label class="form-label text-dark small fw-bold mt-2">Código de cargo</label>
                             {{ form.cargo_codigo }}
+                            <div class="form-text small">Solo números (código de cargo).</div>
                             {% if form.cargo_codigo.errors %}
                                 <div class="text-danger small mt-1">{{ form.cargo_codigo.errors }}</div>
                             {% endif %}
@@ -327,8 +331,6 @@
                     <option value="Miércoles">Miércoles</option>
                     <option value="Jueves">Jueves</option>
                     <option value="Viernes">Viernes</option>
-                    <option value="Sábado">Sábado</option>
-                    <option value="Domingo">Domingo</option>
                 </select>
             </td>
             <td>

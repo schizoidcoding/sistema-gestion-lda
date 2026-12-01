@@ -29,6 +29,7 @@
                     <th class="text-center">Año de Cursada</th>
                     <th class="text-center">Hs Semanales</th>
                     <th class="text-center">Estado</th>
+                    <th class="text-center" style="width: 130px;">Acciones</th>
                 </tr>
             </thead>
             <tbody>
@@ -37,6 +38,7 @@
                     <td>
                         <span class="badge bg-primary text-white fw-bold">{{ m.carrera.codigo }}</span>
                         <span class="text-muted ms-1 small">{{ m.carrera.nombre }}</span>
+                        {% for c in m.carreras_adicionales.all %}<span class="badge bg-light text-primary border ms-1" title="{{ c.nombre }}">+ {{ c.codigo }}</span>{% endfor %}
                     </td>
                     <td class="fw-bold text-dark fs-6">{{ m.nombre }}</td>
                     <td class="text-center text-muted">{{ m.anio_cursada }}° Año</td>
@@ -48,10 +50,18 @@
                             <span class="badge bg-secondary text-white">Inactiva</span>
                         {% endif %}
                     </td>
+                    <td class="text-center text-nowrap">
+                        <a href="{% url 'materia_edit' pk=m.pk %}" class="btn btn-sm btn-outline-primary" title="Editar"><i class="bi bi-pencil"></i></a>
+                        <form method="post" action="{% url 'materia_baja' pk=m.pk %}" class="d-inline" onsubmit="return confirm('{% if m.activo %}¿Confirma dar de baja esta asignatura? Pasará a histórico sin borrarse (RN-03).{% else %}¿Reactivar esta asignatura?{% endif %}')">{% csrf_token %}
+                            <button type="submit" class="btn btn-sm {% if m.activo %}btn-outline-danger{% else %}btn-outline-success{% endif %}" title="{% if m.activo %}Dar de baja{% else %}Reactivar{% endif %}">
+                                <i class="bi {% if m.activo %}bi-slash-circle{% else %}bi-arrow-counterclockwise{% endif %}"></i>
+                            </button>
+                        </form>
+                    </td>
                 </tr>
                 {% empty %}
                 <tr>
-                    <td colspan="5" class="text-center py-4 text-muted">
+                    <td colspan="6" class="text-center py-4 text-muted">
                         No hay asignaturas registradas. Haz clic en "Nueva Asignatura" para dar de alta.
                     </td>
                 </tr>

@@ -1,9 +1,10 @@
 from django.urls import path
-from . import views
+from . import views, views_sistema
 
 urlpatterns = [
     path("", views.dashboard_view, name="dashboard"),
     path("asistencia/", views.asistencia_diaria_view, name="asistencia_diaria"),
+    path("asistencia/exportar-excel/", views_sistema.asistencia_diaria_excel_view, name="asistencia_diaria_excel"),
     path("asistencia/formulario/<int:agente_id>/<str:fecha>/", views.recepcion_formulario_view, name="recepcion_formulario"),
     path("mensual/", views.procesamiento_mensual_view, name="procesamiento_mensual"),
     path("mensual/exportar-excel/", views.exportar_excel_mensual_view, name="exportar_excel_mensual"),
@@ -25,10 +26,24 @@ urlpatterns = [
     path("carreras/<int:pk>/baja/", views.carrera_baja_view, name="carrera_baja"),
     path("materias/", views.materias_list_view, name="materias_list"),
     path("materias/nueva/", views.materia_create_view, name="materia_create"),
+    path("materias/<int:pk>/editar/", views.materia_edit_view, name="materia_edit"),
+    path("materias/<int:pk>/baja/", views.materia_baja_view, name="materia_baja"),
     path("licencias/", views.licencias_list_view, name="licencias_list"),
+    path("licencias/nueva/", views_sistema.licencia_create_view, name="licencia_create"),
+    path("licencias/<int:pk>/editar/", views_sistema.licencia_edit_view, name="licencia_edit"),
+    path("licencias/<int:pk>/baja/", views_sistema.licencia_baja_view, name="licencia_baja"),
+    path("cargos/", views_sistema.cargos_list_view, name="cargos_list"),
+    path("cargos/nuevo/", views_sistema.cargo_create_view, name="cargo_create"),
+    path("cargos/<int:pk>/editar/", views_sistema.cargo_edit_view, name="cargo_edit"),
+    path("cargos/<int:pk>/baja/", views_sistema.cargo_baja_view, name="cargo_baja"),
     path("calendario/", views.calendario_view, name="calendario"),
     path("alertas/", views.alertas_view, name="alertas"),
     path("importar-csv/", views.importar_csv_view, name="importar_csv"),
     path("consultas/", views.consultas_view, name="consultas"),
-    path("auditoria/", views.auditoria_view, name="auditoria"),
+    path("auditoria/", views_sistema.auditoria_view, name="auditoria"),
+    path("usuarios/", views_sistema.usuarios_list_view, name="usuarios_list"),
+    path("usuarios/nuevo/", views_sistema.usuario_create_view, name="usuario_create"),
+    path("usuarios/<int:pk>/editar/", views_sistema.usuario_edit_view, name="usuario_edit"),
+    path("usuarios/<int:pk>/clave/", views_sistema.usuario_password_view, name="usuario_password"),
+    path("usuarios/<int:pk>/baja/", views_sistema.usuario_baja_view, name="usuario_baja"),
 ]

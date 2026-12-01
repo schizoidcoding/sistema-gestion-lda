@@ -67,12 +67,24 @@
                 <span class="d-none d-sm-inline">Siguiente</span> <i class="bi bi-chevron-right"></i>
             </a>
             <a href="?fecha=" class="btn btn-sm btn-ies">Hoy</a>
+            <a href="{% url 'asistencia_diaria_excel' %}?fecha={{ fecha_sel|date:'Y-m-d' }}" class="btn btn-sm btn-outline-success" title="Imprimir parte diario (Excel)">
+                <i class="bi bi-file-earmark-excel me-1"></i><span class="d-none d-sm-inline">Imprimir (Excel)</span>
+            </a>
             <span class="badge bg-primary text-white text-uppercase px-2 py-1 ms-1 fw-bold">
                 {{ nombre_dia }}
             </span>
         </div>
     </div>
 </div>
+
+<!-- DÍA NO LABORAL: sábados y domingos (cambio 20) -->
+{% if fecha_sel|date:"w" == "0" or fecha_sel|date:"w" == "6" %}
+<div class="alert alert-secondary border-secondary d-flex align-items-center gap-3 mb-4 shadow-sm" role="alert">
+    <i class="bi bi-moon-stars-fill fs-2 text-secondary"></i>
+    <div><h6 class="fw-bold mb-1">Día no laboral</h6>
+    <p class="mb-0 small">{{ nombre_dia }} no es día hábil: no hay cátedras ni asistencia que registrar.</p></div>
+</div>
+{% endif %}
 
 <!-- BANNER INFORMATIVO DE FERIADO / DÍA INHÁBIL (RF-10) -->
 {% if feriado_obj %}
@@ -214,7 +226,7 @@
                                     data-agente-nombre="{{ fila.agente.nombre_completo }}"
                                     onchange="cambiarEstadoDocente(this)"
                                     title="Seleccionar estado diario de asistencia">
-                                <option value="PR" {% if fila.estado == 'PR' or fila.estado == 'Presente' %}selected{% endif %}>Presente (PR)</option>
+                                <option value="PR" {% if fila.estado == 'PR' or fila.estado == 'Presente' %}selected{% endif %}{% if fila.tiene_licencia_activa and fila.estado != 'PR' and fila.estado != 'Presente' %} disabled{% endif %}>Presente (PR){% if fila.tiene_licencia_activa and fila.estado != 'PR' and fila.estado != 'Presente' %} — en licencia{% endif %}</option>
                                 <option value="I" {% if fila.estado == 'I' %}selected{% endif %}>Inasistencia (I)</option>
                                 <option value="P" {% if fila.estado == 'P' %}selected{% endif %}>Permiso (P)</option>
                                 <option value="LIC" {% if fila.estado == 'LIC' %}selected{% endif %}>Lic. Médica (LIC)</option>
@@ -272,7 +284,7 @@
                     <!-- 3. COLUMNA ACCIÓN: CARGAR / EDITAR FORMULARIO OFICIAL EN MODAL -->
                     <td class="text-center">
                         <button type="button" 
-                                class="btn btn-sm btn-outline-primary d-inline-flex align-items-center gap-1 shadow-sm btn-justificar-docente"
+                                class="btn btn-sm btn-outline-primary align-items-center gap-1 shadow-sm btn-justificar-docente {% if fila.estado == 'PR' or fila.estado == 'Presente' %}d-none{% else %}d-inline-flex{% endif %}"
                                 id="btn_justificar_{{ fila.agente.id }}"
                                 data-bs-toggle="modal" 
                                 data-bs-target="#modalJustificarFormulario"
@@ -497,6 +509,9 @@ function cambiarEstadoDocente(selectElement) {
     const btnJustificar = document.getElementById(`btn_justificar_${agenteId}`);
     if (btnJustificar) {
         btnJustificar.setAttribute("data-estado", nuevoEstado);
+        // Presente: sin botón Justificar; cualquier otro estado lo muestra (cambio 16)
+        btnJustificar.classList.toggle("d-none", nuevoEstado === "PR");
+        btnJustificar.classList.toggle("d-inline-flex", nuevoEstado !== "PR");
     }
 
     // Envío asíncrono con fetch

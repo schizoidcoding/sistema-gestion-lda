@@ -17,23 +17,38 @@
     </div>
 </div>
 
-<!-- BUSCADOR -->
+<!-- FILTROS -->
 <div class="card p-3 mb-4 shadow-sm border-0 bg-white">
-    <form method="GET" class="row g-2 align-items-center">
-        <div class="col-md-5">
-            <div class="input-group">
-                <span class="input-group-text bg-light text-muted border-end-0"><i class="bi bi-search"></i></span>
-                <input type="text" name="q" value="{{ q }}" class="form-control border-start-0" placeholder="Buscar por usuario, acción o detalles técnicos...">
-            </div>
+    <form method="GET" class="row g-2 align-items-end">
+        <div class="col-md-3">
+            <label class="form-label small fw-bold mb-1">Texto</label>
+            <input type="text" name="q" value="{{ q }}" class="form-control form-control-sm" placeholder="Usuario, acción o detalle...">
         </div>
-        <div class="col-auto">
-            <button type="submit" class="btn btn-ies btn-sm">Buscar</button>
-            {% if q %}
-            <a href="{% url 'auditoria' %}" class="btn btn-sm btn-outline-secondary">Limpiar</a>
-            {% endif %}
+        <div class="col-md-2">
+            <label class="form-label small fw-bold mb-1">Usuario</label>
+            <select name="usuario" class="form-select form-select-sm">
+                <option value="">Todos</option>
+                {% for u in usuarios_opciones %}<option value="{{ u }}" {% if u == f_usuario %}selected{% endif %}>{{ u }}</option>{% endfor %}
+            </select>
         </div>
-        <div class="col-auto ms-auto text-muted small">
-            Mostrando <strong>{{ page_obj|length }}</strong> registros de esta página
+        <div class="col-md-2">
+            <label class="form-label small fw-bold mb-1">Acción</label>
+            <select name="accion" class="form-select form-select-sm">
+                <option value="">Todas</option>
+                {% for a in acciones_opciones %}<option value="{{ a }}" {% if a == f_accion %}selected{% endif %}>{{ a }}</option>{% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label class="form-label small fw-bold mb-1">Desde</label>
+            <input type="date" name="desde" value="{{ f_desde }}" class="form-control form-control-sm">
+        </div>
+        <div class="col-md-2">
+            <label class="form-label small fw-bold mb-1">Hasta</label>
+            <input type="date" name="hasta" value="{{ f_hasta }}" class="form-control form-control-sm">
+        </div>
+        <div class="col-md-1 d-flex gap-1">
+            <button type="submit" class="btn btn-ies btn-sm">Filtrar</button>
+            {% if qstring %}<a href="{% url 'auditoria' %}" class="btn btn-sm btn-outline-secondary" title="Limpiar">×</a>{% endif %}
         </div>
     </form>
 </div>
@@ -84,7 +99,7 @@
         <ul class="pagination pagination-sm mb-0">
             {% if page_obj.has_previous %}
             <li class="page-item">
-                <a class="page-link text-primary" href="?page={{ page_obj.previous_page_number }}{% if q %}&q={{ q }}{% endif %}">Anterior</a>
+                <a class="page-link text-primary" href="?page={{ page_obj.previous_page_number }}{% if qstring %}&{{ qstring }}{% endif %}">Anterior</a>
             </li>
             {% endif %}
             <li class="page-item active">
@@ -92,7 +107,7 @@
             </li>
             {% if page_obj.has_next %}
             <li class="page-item">
-                <a class="page-link text-primary" href="?page={{ page_obj.next_page_number }}{% if q %}&q={{ q }}{% endif %}">Siguiente</a>
+                <a class="page-link text-primary" href="?page={{ page_obj.next_page_number }}{% if qstring %}&{{ qstring }}{% endif %}">Siguiente</a>
             </li>
             {% endif %}
         </ul>

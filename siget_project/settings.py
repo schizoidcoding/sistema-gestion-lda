@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -19,13 +20,31 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-%lcq&%wja6m^0f9yqm_&@-_f9eqh)6j2&yr=+^ry71@-r@t*cv'
+def _env_bool(nombre, defecto=False):
+    return os.environ.get(nombre, str(defecto)).strip().lower() in ("1", "true", "yes", "si", "sí", "on")
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
 
-ALLOWED_HOSTS = ['*']
+def _env_list(nombre, defecto=""):
+    return [x.strip() for x in os.environ.get(nombre, defecto).split(",") if x.strip()]
+
+
+# Configuración por variables de entorno (ver .env.example). Sin variables, se
+# arranca en modo DESARROLLO local; en producción definir DJANGO_DEBUG=False,
+# DJANGO_SECRET_KEY y DJANGO_ALLOWED_HOSTS.
+DEBUG = _env_bool("DJANGO_DEBUG", True)
+
+_SECRET_DEV = 'django-insecure-solo-para-desarrollo-local-no-usar-en-produccion'
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", _SECRET_DEV)
+if not DEBUG and SECRET_KEY == _SECRET_DEV:
+    from django.core.exceptions import ImproperlyConfigured
+    raise ImproperlyConfigured("Con DJANGO_DEBUG=False es obligatorio definir DJANGO_SECRET_KEY.")
+
+ALLOWED_HOSTS = _env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]" if DEBUG else "")
+
+# Detrás de un proxy de confianza (nginx, etc.) para que la bitácora registre la IP real.
+TRUST_X_FORWARDED_FOR = _env_bool("TRUST_X_FORWARDED_FOR", False)
+
+CSRF_TRUSTED_ORIGINS = _env_list("DJANGO_CSRF_TRUSTED_ORIGINS")
 
 # Application definition
 
@@ -79,6 +98,19 @@ DATABASES = {
         'NAME': BASE_DIR / 'db.sqlite3',
     }
 }
+if os.environ.get("DB_ENGINE", "").lower() == "mysql":
+    # Requiere PyMySQL (ver requirements.txt) y las variables DB_NAME/DB_USER/DB_PASSWORD/DB_HOST/DB_PORT.
+    import pymysql
+    pymysql.install_as_MySQLdb()
+    DATABASES['default'] = {
+        'ENGINE': 'django.db.backends.mysql',
+        'NAME': os.environ.get("DB_NAME", "siget"),
+        'USER': os.environ.get("DB_USER", "siget"),
+        'PASSWORD': os.environ.get("DB_PASSWORD", ""),
+        'HOST': os.environ.get("DB_HOST", "127.0.0.1"),
+        'PORT': os.environ.get("DB_PORT", "3306"),
+        'OPTIONS': {'charset': 'utf8mb4'},
+    }
 
 
 # Password validation
@@ -111,6 +143,8 @@ STATIC_URL = '/static/'
 STATICFILES_DIRS = [BASE_DIR / 'static']
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
+# Los certificados NO se sirven como archivos públicos: pasan por una vista protegida por rol
+# (gestion.views_sistema.media_protegida). Ver siget_project/urls.py.
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
@@ -118,12 +152,29 @@ LOGIN_URL = 'login'
 LOGIN_REDIRECT_URL = 'dashboard'
 LOGOUT_REDIRECT_URL = 'login'
 
+# --- Seguridad (efectiva cuando DEBUG=False; verificar con `manage.py check --deploy`) ---
+SESSION_COOKIE_HTTPONLY = True
+CSRF_COOKIE_HTTPONLY = False
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+if not DEBUG:
+    SECURE_SSL_REDIRECT = _env_bool("DJANGO_SSL_REDIRECT", True)
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = int(os.environ.get("DJANGO_HSTS_SECONDS", "31536000"))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+    SECURE_REFERRER_POLICY = 'same-origin'
+    if _env_bool("DJANGO_BEHIND_PROXY", False):
+        SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
 
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+EMAIL_BACKEND = os.environ.get("DJANGO_EMAIL_BACKEND", 'django.core.mail.backends.console.EmailBackend')
+
+# Tests más rápidos: hash de contraseñas liviano solo al correr `manage.py test`.
+import sys  # noqa: E402
+if 'test' in sys.argv:
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']

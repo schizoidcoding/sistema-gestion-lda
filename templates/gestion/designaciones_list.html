@@ -163,6 +163,7 @@
                         {% else %}
                             <span class="badge bg-secondary">{{ d.situacion_revista }}</span>
                         {% endif %}
+                        {% include 'gestion/_cobertura_licencia.html' with cob=d.cobertura_licencia %}
                     </td>
 
                     <!-- VIGENCIA -->

@@ -5,6 +5,7 @@ inválido devuelven el valor por defecto en lugar de lanzar una excepción, para
 que ninguna URL con parámetros manipulados produzca un error 500.
 """
 import ipaddress
+import unicodedata
 from datetime import date, datetime
 
 ANIO_MIN = 2000
@@ -71,3 +72,28 @@ def get_client_ip(request):
         return str(ipaddress.ip_address(candidata)) if candidata else None
     except ValueError:
         return None
+
+
+def normalizar_texto(valor):
+    """Minúsculas y sin tildes/diacríticos: 'Pérez' -> 'perez' (cambio 4)."""
+    texto = unicodedata.normalize("NFD", str(valor or ""))
+    return "".join(c for c in texto if unicodedata.category(c) != "Mn").casefold()
+
+
+def filtrar_sin_acentos(queryset, q, campos):
+    """Filtra ``queryset`` por texto ignorando mayúsculas y tildes (portable: SQLite y MySQL).
+
+    Cada palabra de ``q`` debe aparecer en alguno de los ``campos`` (rutas ORM,
+    p. ej. ``"agente__apellido"``). Devuelve el queryset original si ``q`` está vacío."""
+    palabras = normalizar_texto(q).split()
+    if not palabras:
+        return queryset
+    ids = set()
+    vistos = {}
+    for fila in queryset.order_by().values_list("pk", *campos):
+        vistos.setdefault(fila[0], []).extend(fila[1:])
+    for pk, valores in vistos.items():
+        pajar = " ".join(normalizar_texto(v) for v in valores if v is not None)
+        if all(w in pajar for w in palabras):
+            ids.add(pk)
+    return queryset.filter(pk__in=ids)

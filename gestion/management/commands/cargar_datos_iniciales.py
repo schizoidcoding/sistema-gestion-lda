@@ -68,14 +68,14 @@ class Command(BaseCommand):
                     "first_name": fname,
                     "last_name": lname,
                     "email": email,
-                    "is_staff": True,
+                    "is_staff": (username == "admin"),   # solo Administración entra a /admin/
                     "is_superuser": (username == "admin")
                 }
             )
             user.first_name = fname
             user.last_name = lname
             user.email = email
-            user.is_staff = True
+            user.is_staff = (username == "admin")
             if username == "admin":
                 user.is_superuser = True
             user.set_password(pwd)

@@ -16,7 +16,7 @@
                     </p>
                 </div>
                 <a href="{% url 'agentes_list' %}" class="btn btn-outline-secondary btn-sm">
-                    <i class="bi bi-arrow-left me-1"></i>Volver al Padrón
+                    <i class="bi bi-arrow-left me-1"></i>Volver al Catálogo
                 </a>
             </div>
         </div>
@@ -103,13 +103,6 @@
                     </div>
 
                     <div class="row g-3 mb-3">
-                        <div class="col-md-6">
-                            <label class="form-label text-dark small fw-bold">Situación de Revista Predeterminada *</label>
-                            {{ form.situacion_revista_defecto }}
-                            {% if form.situacion_revista_defecto.errors %}
-                                <div class="text-danger small mt-1">{{ form.situacion_revista_defecto.errors }}</div>
-                            {% endif %}
-                        </div>
                         <div class="col-md-6">
                             <label class="form-label text-dark small fw-bold">Tope Máximo Semanal (Hs Cátedra)</label>
                             {{ form.max_horas_semanales }}

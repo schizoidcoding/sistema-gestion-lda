@@ -138,9 +138,8 @@ class GrillaFranjasTests(BaseP0):
             fila = next(f for f in r.context["filas"] if f["agente"].pk == self.agente.pk)
             self.assertTrue(fila["tiene_catedra_hoy"], fecha)
             self.assertEqual(fila["horas_hoy"], 2)
-        r = c.get("/asistencia/?fecha=2026-11-10")   # martes: sin cátedra
-        fila = next(f for f in r.context["filas"] if f["agente"].pk == self.agente.pk)
-        self.assertFalse(fila["tiene_catedra_hoy"])
+        r = c.get("/asistencia/?fecha=2026-11-10")   # martes: sin cátedra -> ya no se lista (cambio 18)
+        self.assertFalse([f for f in r.context["filas"] if f["agente"].pk == self.agente.pk])
 
     def test_recepcion_formulario_usa_franjas_del_dia(self):
         HorarioDesignacion.objects.create(designacion=self.desig, dia_semana="Miércoles", hora_inicio=time(18, 30), hora_fin=time(20, 30), horas_catedra=2)
@@ -208,9 +207,9 @@ class RolesTests(BaseP0):
         self.assertIn(reverse("asistencia_diaria"), html_bed)
         html_sec = self.cliente(self.secretaria).get(reverse("dashboard")).content.decode()
         self.assertIn(reverse("auditoria"), html_sec)
-        self.assertNotIn('href="/admin/"', html_sec)
+        self.assertNotIn(reverse("usuarios_list"), html_sec)
         html_adm = self.cliente(self.superu).get(reverse("dashboard")).content.decode()
-        self.assertIn('href="/admin/"', html_adm)
+        self.assertIn(reverse("usuarios_list"), html_adm)  # P1-9: pantalla propia de usuarios
 
     def test_pagina_403_amigable(self):
         r = self.cliente(self.bedelia).get(reverse("auditoria"))

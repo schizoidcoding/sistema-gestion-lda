@@ -61,22 +61,30 @@ siget/
 │   ├── models.py                      # Modelos ORM: Agente, Carrera, Materia, Designacion,
 │   │                                  # HorarioDesignacion, Suplencia, TipoLicencia, Feriado,
 │   │                                  # NovedadAsistencia, Disposicion, RenglonMensual, Auditoria
-│   ├── forms.py                       # Formularios y validaciones (tope 30 hs, anti-auto-suplencia, CSV)
+│   ├── admin.py                       # Panel /admin/ (solo Administración); bitácora de solo lectura
+│   ├── signals.py                     # Auditoría de inicio/cierre de sesión y login fallido (RF-20)
+│   ├── validators.py                  # DNI, CUIL, teléfono y certificados (extensión, 5 MB, firma de bytes)
+│   ├── permisos.py                    # Matriz única de roles (Bedelía / Secretaría / Administración)
 │   ├── urls.py                        # Enrutador interno de rutas de negocio
-│   ├── views.py                       # Vistas controladoras web y respuestas JSON reactivas
-│   ├── tests.py                       # Suite de 22 pruebas unitarias y de integración
+│   ├── views_sistema.py               # Usuarios, auditoría con filtros, cargos, licencias, Excel diario, media protegida
 │   │
-│   ├── services/                      # Capa de Lógica de Negocio y Reglas de Dominio
-│   │   ├── __init__.py                # ProcesadorMensual, ExportadorExcel, ImportadorCSV,
-│   │   │                              # CalculadorAlertas, JustificacionService y registrar_auditoria
-│   │   └── horarios.py                # HorarioService (validación de franjas y superposiciones)
-│   │
+│   ├── views/                         # Vistas finas por tema (reciben request, llaman a services)
+│   │   ├── agentes.py  designaciones.py  suplencias.py  asistencia.py
+│   │   └── mensual.py  catalogos.py  importacion.py  reportes.py
+│   ├── forms/                         # Formularios por tema (personal, designaciones, catalogos, usuarios...)
+│   ├── services/                      # Lógica de negocio sin dependencia del request
+│   │   ├── horarios.py                # HorarioService (franjas, tope 30 hs, superposiciones)
+│   │   ├── asistencia.py              # Justificación, grilla diaria y cobertura de licencias
+│   │   ├── mensual.py  exportacion.py  importacion.py  alertas.py  auditoria.py  constantes.py
+│   ├── migrations/                    # 0004 cargos + materia en varias carreras; 0005 restricciones de unicidad
+│   └── tests/                         # Suite modular: test_p0 / test_p1 / test_p2 y un módulo por tema
+│
 │   └── management/
 │       └── commands/
 │           └── cargar_datos_iniciales.py # Seeder oficial de catálogos, roles, feriados y docentes
 │
 ├── templates/                         # Plantillas HTML con Bootstrap 5.3
-│   ├── base.html                      # Layout maestro con barra horizontal del IESETyFP y toasts flotantes
+│   ├── base.html                      # Layout maestro (menú lateral y toasts); estilos en static/css/siget.css
 │   ├── registration/
 │   │   └── login.html                 # Pantalla de acceso seguro con credenciales institucionales (RF-19)
 │   └── gestion/
@@ -85,7 +93,7 @@ siget/
 │       ├── recepcion_formulario.html  # Formulario físico con artículo normativo y carga de certificado
 │       ├── suplencia_form.html        # Pantalla dedicada de asignación de suplencias en 3 pasos
 │       ├── procesamiento_mensual.html # Cuadros IL-01 / IL-02 y Disposiciones consecutivas
-│       ├── agentes_list.html          # Padrón docente con pluralidad de revistas activas
+│       ├── agentes_list.html          # Catálogo de agentes con pluralidad de revistas activas
 │       ├── agente_form.html           # Alta/edición de agentes con preservación de ceros (RN-01)
 │       ├── agente_detail.html         # Ficha individual del docente con historial persistente
 │       ├── designaciones_list.html    # Cátedras, designaciones y horarios
@@ -101,6 +109,7 @@ siget/
 │       └── auditoria.html             # Registro inmutable de trazabilidad (RF-20)
 │
 ├── static/                            # Recursos estáticos
+│   ├── css/siget.css                  # Estilos institucionales comunes
 │   └── img/
 │       ├── logo_iesetyfp.jpg          # Isologo institucional del IESETyFP
 │       └── icon.ico                   # Favicon
@@ -261,3 +270,35 @@ El sistema cuenta con un rol de **Bedelía unificado** (sin división artificial
 Proyecto Final de Cátedra — **Tecnicatura Superior en Desarrollo de Software**  
 **Instituto de Educación Superior de Educación Técnica y Formación Profesional (IESETyFP)**  
 *Resistencia, Chaco, Argentina — Ciclo Lectivo 2026*
+
+
+---
+
+## 🧪 5. Pruebas
+
+```bash
+py manage.py check
+py manage.py makemigrations --check --dry-run
+py manage.py test --parallel          # toda la suite
+py manage.py test gestion.tests.test_cobertura   # un módulo
+```
+
+## 🔐 6. Configuración por entorno
+
+Copiar `.env.example` a `.env` y completar. En producción: `DJANGO_DEBUG=0`, `DJANGO_SECRET_KEY` propia,
+`DJANGO_ALLOWED_HOSTS`, y verificar con `py manage.py check --deploy`. Los certificados se sirven solo a usuarios
+autenticados con rol operativo (`/media/...`), nunca como archivos públicos. MySQL es opcional (`DB_ENGINE=mysql`).
+
+## 👥 7. Roles
+
+| Rol | Alcance |
+|---|---|
+| Bedelía | Asistencia diaria, formularios, suplencias, consultas |
+| Secretaría | Todo lo anterior + legajos, carreras, materias, cargos, licencias, mensual, CSV y auditoría |
+| Administración | Todo lo anterior + usuarios y roles (`/usuarios/`) y panel `/admin/` |
+
+## 🔄 8. Cobertura de licencias
+
+Al registrar una licencia con suplente **no se crean designaciones de suplencia**: la designación del docente
+muestra «cubierto por X · finaliza el dd/mm (restan N días)». Al terminar el período la designación vuelve
+sola a la normalidad. La asignación manual de suplencias (menú Personal) sigue creando designaciones SUP.

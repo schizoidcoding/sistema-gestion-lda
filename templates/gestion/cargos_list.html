@@ -1,0 +1,34 @@
+{% extends 'base.html' %}
+{% block title %}Cargos - SIGET{% endblock %}
+{% block content %}
+<div class="card p-3 mb-4 shadow-sm border-0 bg-white">
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <h2 class="h4 fw-bold mb-0 text-primary"><i class="bi bi-person-badge-fill me-2"></i>Cargos</h2>
+        <a href="{% url 'cargo_create' %}" class="btn btn-ies btn-sm"><i class="bi bi-plus-circle me-1"></i>Nuevo cargo</a>
+    </div>
+</div>
+<div class="card shadow-sm border-0 overflow-hidden bg-white">
+    <div class="table-responsive">
+        <table class="table table-hover table-ies align-middle mb-0 small">
+            <thead class="table-light text-uppercase"><tr><th>Código</th><th>Cargo</th><th>Categoría</th><th>Estado</th><th class="text-center">Acciones</th></tr></thead>
+            <tbody>
+            {% for c in cargos %}
+                <tr>
+                    <td class="font-monospace fw-bold">{{ c.codigo }}</td>
+                    <td>{{ c.nombre }}</td>
+                    <td>{{ c.get_categoria_display }}</td>
+                    <td>{% if c.activo %}<span class="badge bg-success">Activo</span>{% else %}<span class="badge bg-secondary">Inactivo</span>{% endif %}</td>
+                    <td class="text-center text-nowrap">
+                        <a href="{% url 'cargo_edit' c.pk %}" class="btn btn-sm btn-outline-primary"><i class="bi bi-pencil"></i></a>
+                        <form method="post" action="{% url 'cargo_baja' c.pk %}" class="d-inline">{% csrf_token %}
+                            <button class="btn btn-sm {% if c.activo %}btn-outline-danger{% else %}btn-outline-success{% endif %}" title="{% if c.activo %}Dar de baja{% else %}Reactivar{% endif %}">
+                                <i class="bi {% if c.activo %}bi-slash-circle{% else %}bi-arrow-counterclockwise{% endif %}"></i></button>
+                        </form>
+                    </td>
+                </tr>
+            {% empty %}<tr><td colspan="5" class="text-center py-4 text-muted">Sin cargos.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

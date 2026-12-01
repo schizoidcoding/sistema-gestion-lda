@@ -1,20 +1,31 @@
 import os
 from django import forms
+from django.contrib.auth.models import Group, User
+from django.contrib.auth.password_validation import validate_password
+from django.db.models import Q
 from django.core.exceptions import ValidationError
 from datetime import date
 from .utils import parse_id
+from .validators import (
+    validar_dni, validar_cuil, validar_telefono, validar_certificado,
+)
+from .permisos import GRUPO_ADMIN, GRUPO_BEDELIA, GRUPO_SECRETARIA
 from .models import (
     Agente, Carrera, Materia, Designacion, HorarioDesignacion, Suplencia,
-    TipoLicencia, NovedadAsistencia
+    TipoLicencia, NovedadAsistencia, Cargo
 )
 from .services.horarios import HorarioService
+
+DIAS_HABILES = [d for d in Designacion.DIAS_SEMANA if d[0] not in ("Sábado", "Domingo")]
+DIAS_HABILES_NOMBRES = {d[0] for d in DIAS_HABILES}
+
 
 class AgenteForm(forms.ModelForm):
     class Meta:
         model = Agente
         fields = [
             "dni", "legajo", "apellido", "nombre", "sexo",
-            "cuil", "email", "telefono", "situacion_revista_defecto",
+            "cuil", "email", "telefono",
             "max_horas_semanales", "activo"
         ]
         widgets = {
@@ -26,8 +37,7 @@ class AgenteForm(forms.ModelForm):
             "cuil": forms.TextInput(attrs={"class": "form-control", "placeholder": "20-xxxxxxxx-x"}),
             "email": forms.EmailInput(attrs={"class": "form-control", "placeholder": "correo@iesetyfp.edu.ar"}),
             "telefono": forms.TextInput(attrs={"class": "form-control", "placeholder": "3624-xxxxxx"}),
-            "situacion_revista_defecto": forms.Select(attrs={"class": "form-select"}),
-            "max_horas_semanales": forms.NumberInput(attrs={"class": "form-control", "value": 30}),
+            "max_horas_semanales": forms.NumberInput(attrs={"class": "form-control", "value": 30, "min": 1}),
             "activo": forms.CheckboxInput(attrs={"class": "form-check-input"}),
         }
 
@@ -46,11 +56,7 @@ class AgenteForm(forms.ModelForm):
             self.initial.setdefault("sexo", "M")
 
     def clean_dni(self):
-        dni = str(self.cleaned_data.get("dni", "")).strip().replace(".", "").replace(" ", "")
-        if not dni:
-            raise ValidationError("El DNI es obligatorio y no puede quedar vacío.")
-        if len(dni) > 8:
-            raise ValidationError("El DNI no puede superar los 8 caracteres numéricos (RF-01).")
+        dni = validar_dni(self.cleaned_data.get("dni", ""))
         qs = Agente.objects.filter(dni=dni)
         if self.instance and self.instance.pk:
             qs = qs.exclude(pk=self.instance.pk)
@@ -59,25 +65,17 @@ class AgenteForm(forms.ModelForm):
         return dni
 
     def clean_cuil(self):
-        cuil = str(self.cleaned_data.get("cuil", "") or "").strip()
-        if cuil:
-            if not (11 <= len(cuil) <= 13):
-                raise ValidationError("El CUIL debe contener entre 11 y 13 caracteres (ej: 20-xxxxxxxx-x o 11 dígitos numéricos).")
-        return cuil
+        return validar_cuil(self.cleaned_data.get("cuil"))
 
     def clean_telefono(self):
-        tel = str(self.cleaned_data.get("telefono", "") or "").strip()
-        if tel:
-            if not (10 <= len(tel) <= 14):
-                raise ValidationError("El teléfono debe contener entre 10 y 14 caracteres (ej: 3624-xxxxxx).")
-        return tel
+        return validar_telefono(self.cleaned_data.get("telefono"))
 
     def clean_legajo(self):
-        legajo = str(self.cleaned_data.get("legajo", "")).strip()
+        legajo = " ".join(str(self.cleaned_data.get("legajo", "")).split()).upper()
         if not legajo:
             if self.instance and self.instance.pk and self.instance.legajo:
                 return self.instance.legajo
-            dni = str(self.cleaned_data.get("dni", "")).strip().replace(".", "").replace(" ", "")
+            dni = str(self.cleaned_data.get("dni", "") or "")
             legajo = f"LEG-{dni}" if dni else "S/L"
         qs = Agente.objects.filter(legajo=legajo)
         if self.instance and self.instance.pk:
@@ -111,7 +109,7 @@ class AgenteForm(forms.ModelForm):
 
 class DesignacionForm(forms.ModelForm):
     dia_semana = forms.ChoiceField(
-        choices=[("", "-- Sin definir (especificado en franjas) --")] + list(Designacion.DIAS_SEMANA),
+        choices=[("", "-- Sin definir (especificado en franjas) --")] + DIAS_HABILES,
         required=False,
         widget=forms.Select(attrs={"class": "form-select"})
     )
@@ -127,13 +125,14 @@ class DesignacionForm(forms.ModelForm):
     )
     horas_catedra = forms.IntegerField(
         required=False,
+        min_value=1,
         widget=forms.NumberInput(attrs={"class": "form-control", "min": 1, "max": 10})
     )
 
     class Meta:
         model = Designacion
         fields = [
-            "agente", "materia", "cargo_codigo", "situacion_revista",
+            "agente", "materia", "cargo", "cargo_codigo", "situacion_revista",
             "instrumento_legal", "vigencia_desde", "vigencia_hasta",
             "activo", "observaciones",
             "dia_semana", "hora_inicio", "hora_fin", "horas_catedra"
@@ -141,7 +140,8 @@ class DesignacionForm(forms.ModelForm):
         widgets = {
             "agente": forms.Select(attrs={"class": "form-select", "id": "id_agente"}),
             "materia": forms.Select(attrs={"class": "form-select", "id": "id_materia"}),
-            "cargo_codigo": forms.TextInput(attrs={"class": "form-control", "placeholder": "Cátedra / Horas Cátedra"}),
+            "cargo": forms.Select(attrs={"class": "form-select", "id": "id_cargo"}),
+            "cargo_codigo": forms.TextInput(attrs={"class": "form-control", "placeholder": "Código numérico (ej. 101)", "inputmode": "numeric", "pattern": "[0-9]*"}),
             "situacion_revista": forms.Select(attrs={"class": "form-select", "id": "id_situacion_revista", "onchange": "actualizarVisibilidadSuplencia()"}),
             "instrumento_legal": forms.TextInput(attrs={"class": "form-control", "placeholder": "Res. N° ... / Disp. N° ..."}),
             "vigencia_desde": forms.TextInput(attrs={"class": "form-control", "value": "SIN INICIO"}),
@@ -152,17 +152,47 @@ class DesignacionForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.fields["cargo_codigo"].required = False
+        # Cambio 8: el cargo se elige de la lista (CRUD de cargos); solo los activos (más el ya asignado).
+        qs_cargos = Cargo.objects.filter(activo=True)
+        if self.instance and self.instance.pk and self.instance.cargo_id:
+            qs_cargos = Cargo.objects.filter(Q(activo=True) | Q(pk=self.instance.cargo_id))
+        self.fields["cargo"].queryset = qs_cargos
+        self.fields["cargo"].required = False
+        self.fields["cargo"].empty_label = "— Sin especificar —"
         if "materia" in self.fields:
             self.fields["materia"].label_from_instance = lambda obj: (
                 f"{obj.nombre} [{obj.carrera.codigo} - {obj.carrera.nombre}]"
                 + (f" (Plan: {obj.carrera.resolucion})" if obj.carrera and obj.carrera.resolucion else "")
             )
 
+    def clean_cargo_codigo(self):
+        valor = str(self.cleaned_data.get("cargo_codigo") or "").strip()
+        actual = self.instance.cargo_codigo if (self.instance and self.instance.pk) else ""
+        if not valor:
+            return actual or "0"
+        if valor == actual:
+            return valor  # valor heredado (puede ser el texto legado); no se obliga a cambiarlo
+        if not valor.isdigit():
+            raise ValidationError("El cargo o código debe ser un valor numérico (solo dígitos, sin negativos).")
+        return valor
+
+    def clean_dia_semana(self):
+        dia = self.cleaned_data.get("dia_semana")
+        if dia and dia not in DIAS_HABILES_NOMBRES:
+            raise ValidationError("Solo se pueden asignar días hábiles (lunes a viernes).")
+        return dia
+
     def clean(self):
         cleaned_data = super().clean()
         agente = cleaned_data.get("agente")
         horas = cleaned_data.get("horas_catedra") or 0
         activo = cleaned_data.get("activo")
+
+        # El código numérico acompaña al cargo elegido.
+        cargo = cleaned_data.get("cargo")
+        if cargo:
+            cleaned_data["cargo_codigo"] = cargo.codigo
 
         if agente and activo and horas > 0:
             excluir_id = self.instance.pk if self.instance and self.instance.pk else None
@@ -183,6 +213,16 @@ class HorarioDesignacionForm(forms.ModelForm):
             "horas_catedra": forms.NumberInput(attrs={"class": "form-control form-control-sm text-center", "min": 1, "max": 10}),
             "activo": forms.CheckboxInput(attrs={"class": "form-check-input"}),
         }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["dia_semana"].choices = [("", "---------")] + DIAS_HABILES
+
+    def clean_dia_semana(self):
+        dia = self.cleaned_data.get("dia_semana")
+        if dia and dia not in DIAS_HABILES_NOMBRES:
+            raise ValidationError("Solo se pueden asignar días hábiles (lunes a viernes).")
+        return dia
 
     def has_changed(self):
         if self.empty_permitted:
@@ -419,7 +459,7 @@ class CarreraForm(forms.ModelForm):
             "codigo": forms.TextInput(attrs={"class": "form-control", "placeholder": "TEC-DS"}),
             "nombre": forms.TextInput(attrs={"class": "form-control"}),
             "resolucion": forms.TextInput(attrs={"class": "form-control", "placeholder": "Res. Ministerial N° ..."}),
-            "duracion_anios": forms.NumberInput(attrs={"class": "form-control", "min": 1, "max": 10}),
+            "duracion_anios": forms.NumberInput(attrs={"class": "form-control", "min": 1, "max": 5}),
             "activo": forms.CheckboxInput(attrs={"class": "form-check-input"}),
         }
 
@@ -438,6 +478,8 @@ class CarreraForm(forms.ModelForm):
             num = int(val)
             if num <= 0:
                 raise ValidationError("La duración en años debe ser un número positivo.")
+            if num > 5:
+                raise ValidationError("La duración máxima de una carrera es de 5 años.")
             return num
         except (ValueError, TypeError):
             raise ValidationError("La duración en años debe ser un número entero.")
@@ -446,15 +488,35 @@ class CarreraForm(forms.ModelForm):
 class MateriaForm(forms.ModelForm):
     class Meta:
         model = Materia
-        fields = ["carrera", "codigo", "nombre", "anio_cursada", "horas_semanales", "activo"]
+        fields = ["carrera", "carreras_adicionales", "codigo", "nombre", "anio_cursada", "horas_semanales", "activo"]
         widgets = {
             "carrera": forms.Select(attrs={"class": "form-select"}),
+            "carreras_adicionales": forms.SelectMultiple(attrs={"class": "form-select", "size": 5}),
             "codigo": forms.TextInput(attrs={"class": "form-control", "placeholder": "MAT-01"}),
             "nombre": forms.TextInput(attrs={"class": "form-control"}),
-            "anio_cursada": forms.NumberInput(attrs={"class": "form-control"}),
-            "horas_semanales": forms.NumberInput(attrs={"class": "form-control"}),
+            "anio_cursada": forms.NumberInput(attrs={"class": "form-control", "min": 1, "max": 5}),
+            "horas_semanales": forms.NumberInput(attrs={"class": "form-control", "min": 1}),
             "activo": forms.CheckboxInput(attrs={"class": "form-check-input"}),
         }
+
+    def clean_carreras_adicionales(self):
+        extra = self.cleaned_data.get("carreras_adicionales")
+        principal = self.cleaned_data.get("carrera")
+        if extra is not None and principal is not None:
+            return extra.exclude(pk=principal.pk)
+        return extra
+
+    def clean_anio_cursada(self):
+        val = self.cleaned_data.get("anio_cursada")
+        if val is None or val < 1:
+            raise ValidationError("El año de cursada debe ser un número positivo.")
+        return val
+
+    def clean_horas_semanales(self):
+        val = self.cleaned_data.get("horas_semanales")
+        if val is None or val < 1:
+            raise ValidationError("Las horas semanales deben ser un número positivo.")
+        return val
 
 
 class RecepcionFormularioFisicoForm(forms.Form):
@@ -491,8 +553,8 @@ class RecepcionFormularioFisicoForm(forms.Form):
     )
     adjunto_certificado = forms.FileField(
         required=False,
-        label="Adjuntar Certificado / Formulario Escaneado (PDF o Imagen)",
-        widget=forms.ClearableFileInput(attrs={"class": "form-control"})
+        label="Adjuntar Certificado / Formulario Escaneado (PDF, JPG o PNG, máx. 5 MB)",
+        widget=forms.ClearableFileInput(attrs={"class": "form-control", "accept": ".pdf,.jpg,.jpeg,.png"})
     )
     observaciones = forms.CharField(
         required=False,
@@ -519,6 +581,9 @@ class RecepcionFormularioFisicoForm(forms.Form):
         self.titular_agente = titular_agente
         if titular_agente:
             self.fields["suplente"].queryset = Agente.objects.filter(activo=True).exclude(pk=titular_agente.pk).order_by("apellido", "nombre")
+
+    def clean_adjunto_certificado(self):
+        return validar_certificado(self.cleaned_data.get("adjunto_certificado"))
 
     def clean_suplente(self):
         suplente = self.cleaned_data.get("suplente")
@@ -585,3 +650,203 @@ class ImportarCSVForm(forms.Form):
             raise ValidationError(f"Error al verificar la estructura del archivo: {e}")
 
         return archivo
+
+
+# ======================================================================
+# P1-9 · Usuarios y roles (RF-19) — solo Administración
+# ======================================================================
+ROL_CHOICES = [
+    (GRUPO_BEDELIA, "Bedelía"),
+    (GRUPO_SECRETARIA, "Secretaría"),
+    (GRUPO_ADMIN, "Administración"),
+]
+
+
+def aplicar_rol(usuario, rol):
+    """Deja al usuario en un único grupo de rol. Administración = acceso total
+    (is_staff + is_superuser); Bedelía/Secretaría no entran a /admin/."""
+    usuario.groups.clear()
+    usuario.groups.add(Group.objects.get_or_create(name=rol)[0])
+    es_admin = rol == GRUPO_ADMIN
+    if usuario.is_staff != es_admin or usuario.is_superuser != es_admin:
+        usuario.is_staff = es_admin
+        usuario.is_superuser = es_admin
+        usuario.save(update_fields=["is_staff", "is_superuser"])
+
+
+class UsuarioBaseForm(forms.ModelForm):
+    rol = forms.ChoiceField(choices=ROL_CHOICES, label="Rol institucional",
+                            widget=forms.Select(attrs={"class": "form-select"}))
+
+    class Meta:
+        model = User
+        fields = ["username", "first_name", "last_name", "email", "is_active"]
+        widgets = {
+            "username": forms.TextInput(attrs={"class": "form-control", "autocomplete": "off"}),
+            "first_name": forms.TextInput(attrs={"class": "form-control"}),
+            "last_name": forms.TextInput(attrs={"class": "form-control"}),
+            "email": forms.EmailInput(attrs={"class": "form-control"}),
+            "is_active": forms.CheckboxInput(attrs={"class": "form-check-input"}),
+        }
+        labels = {"username": "Usuario", "first_name": "Nombre(s)", "last_name": "Apellido(s)",
+                  "email": "Correo electrónico", "is_active": "Usuario activo"}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["first_name"].required = True
+        self.fields["last_name"].required = True
+        self.fields["email"].required = False
+
+
+class UsuarioCrearForm(UsuarioBaseForm):
+    password1 = forms.CharField(label="Contraseña", strip=False,
+                                widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "new-password"}))
+    password2 = forms.CharField(label="Repetir contraseña", strip=False,
+                                widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "new-password"}))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.initial.setdefault("is_active", True)
+        self.initial.setdefault("rol", GRUPO_BEDELIA)
+
+    def clean(self):
+        data = super().clean()
+        p1, p2 = data.get("password1"), data.get("password2")
+        if p1 and p2 and p1 != p2:
+            self.add_error("password2", "Las contraseñas no coinciden.")
+        elif p1:
+            candidato = User(username=data.get("username", ""), first_name=data.get("first_name", ""),
+                             last_name=data.get("last_name", ""), email=data.get("email", ""))
+            try:
+                validate_password(p1, candidato)
+            except ValidationError as exc:
+                self.add_error("password1", exc)
+        return data
+
+    def save(self, commit=True):
+        usuario = super().save(commit=False)
+        usuario.set_password(self.cleaned_data["password1"])
+        if commit:
+            usuario.save()
+            aplicar_rol(usuario, self.cleaned_data["rol"])
+        return usuario
+
+
+class UsuarioEditarForm(UsuarioBaseForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance and self.instance.pk and not self.is_bound:
+            grupos = set(self.instance.groups.values_list("name", flat=True))
+            if self.instance.is_superuser:
+                grupos.add(GRUPO_ADMIN)
+            for rol, _ in ROL_CHOICES:
+                if rol in grupos:
+                    self.initial["rol"] = rol
+                    break
+
+    def save(self, commit=True):
+        usuario = super().save(commit=commit)
+        if commit:
+            aplicar_rol(usuario, self.cleaned_data["rol"])
+        return usuario
+
+
+class UsuarioPasswordForm(forms.Form):
+    password1 = forms.CharField(label="Nueva contraseña", strip=False,
+                                widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "new-password"}))
+    password2 = forms.CharField(label="Repetir contraseña", strip=False,
+                                widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "new-password"}))
+
+    def __init__(self, *args, usuario=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.usuario = usuario
+
+    def clean(self):
+        data = super().clean()
+        p1, p2 = data.get("password1"), data.get("password2")
+        if p1 and p2 and p1 != p2:
+            self.add_error("password2", "Las contraseñas no coinciden.")
+        elif p1:
+            try:
+                validate_password(p1, self.usuario)
+            except ValidationError as exc:
+                self.add_error("password1", exc)
+        return data
+
+
+# ======================================================================
+# Cambios: nuevos artículos de licencia (ABM del nomenclador)
+# ======================================================================
+class TipoLicenciaForm(forms.ModelForm):
+    class Meta:
+        model = TipoLicencia
+        fields = ["hoja", "hoja_nombre", "articulo", "codigo", "nombre",
+                  "cuadro_destino", "es_medica", "tope_anual_dias", "activo"]
+        widgets = {
+            "hoja": forms.NumberInput(attrs={"class": "form-control", "min": 1, "max": 6}),
+            "hoja_nombre": forms.TextInput(attrs={"class": "form-control", "placeholder": "Hoja 3: Inasistencias y Permisos"}),
+            "articulo": forms.TextInput(attrs={"class": "form-control", "placeholder": "Art. 114 p"}),
+            "codigo": forms.TextInput(attrs={"class": "form-control", "placeholder": "114P"}),
+            "nombre": forms.TextInput(attrs={"class": "form-control"}),
+            "cuadro_destino": forms.Select(attrs={"class": "form-select"}),
+            "es_medica": forms.CheckboxInput(attrs={"class": "form-check-input"}),
+            "tope_anual_dias": forms.NumberInput(attrs={"class": "form-control", "min": 1}),
+            "activo": forms.CheckboxInput(attrs={"class": "form-check-input"}),
+        }
+
+    def clean_hoja(self):
+        val = self.cleaned_data.get("hoja")
+        if val is None or val < 1:
+            raise ValidationError("La hoja debe ser un número positivo.")
+        return val
+
+    def clean_codigo(self):
+        codigo = " ".join(str(self.cleaned_data.get("codigo", "")).split()).upper()
+        if not codigo:
+            raise ValidationError("El código es obligatorio.")
+        qs = TipoLicencia.objects.filter(codigo__iexact=codigo)
+        if self.instance and self.instance.pk:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise ValidationError(f"Ya existe una licencia con el código {codigo}.")
+        return codigo
+
+    def clean_tope_anual_dias(self):
+        val = self.cleaned_data.get("tope_anual_dias")
+        if val is not None and val < 1:
+            raise ValidationError("El tope anual debe ser un número positivo.")
+        return val
+
+
+class CargoForm(forms.ModelForm):
+    class Meta:
+        model = Cargo
+        fields = ["codigo", "nombre", "categoria", "activo"]
+        widgets = {
+            "codigo": forms.TextInput(attrs={"class": "form-control", "placeholder": "101", "inputmode": "numeric", "pattern": "[0-9]*"}),
+            "nombre": forms.TextInput(attrs={"class": "form-control"}),
+            "categoria": forms.Select(attrs={"class": "form-select"}),
+            "activo": forms.CheckboxInput(attrs={"class": "form-check-input"}),
+        }
+
+    def clean_codigo(self):
+        codigo = str(self.cleaned_data.get("codigo") or "").strip()
+        if not codigo.isdigit():
+            raise ValidationError("El código de cargo debe ser numérico (solo dígitos, sin negativos).")
+        qs = Cargo.objects.filter(codigo=codigo)
+        if self.instance and self.instance.pk:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise ValidationError("Ya existe un cargo con ese código.")
+        return codigo
+
+    def clean_nombre(self):
+        nombre = " ".join(str(self.cleaned_data.get("nombre") or "").split())
+        if not nombre:
+            raise ValidationError("El nombre es obligatorio.")
+        qs = Cargo.objects.filter(nombre__iexact=nombre)
+        if self.instance and self.instance.pk:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise ValidationError("Ya existe un cargo con ese nombre.")
+        return nombre

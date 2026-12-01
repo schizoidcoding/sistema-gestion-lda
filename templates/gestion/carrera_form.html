@@ -58,6 +58,7 @@
                         <div class="col-md-6">
                             <label class="form-label text-dark small fw-bold">Duración en Años *</label>
                             {{ form.duracion_anios }}
+                            <div class="form-text small">Máximo 5 años.</div>
                             <div class="form-text small">Años lectivos del plan (por defecto 3).</div>
                             {% if form.duracion_anios.errors %}
                                 <div class="text-danger small mt-1">{{ form.duracion_anios.errors }}</div>

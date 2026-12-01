@@ -23,6 +23,7 @@ GRUPO_ADMIN = "Administración"
 ROLES_OPERATIVOS = (GRUPO_BEDELIA, GRUPO_SECRETARIA, GRUPO_ADMIN)   # uso diario
 ROLES_GESTION = (GRUPO_SECRETARIA, GRUPO_ADMIN)                     # altas, bajas, mensual, CSV
 ROLES_AUDITORIA = (GRUPO_SECRETARIA, GRUPO_ADMIN)                   # consulta de bitácora
+ROLES_ADMIN = (GRUPO_ADMIN,)                                        # usuarios y roles (RF-19)
 # ----------------------------------------------------------------------------
 
 

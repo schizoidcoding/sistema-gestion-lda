@@ -1,0 +1,51 @@
+{% extends 'base.html' %}
+{% block title %}Usuarios y Roles - SIGET{% endblock %}
+{% block content %}
+<div class="card p-3 mb-4 shadow-sm border-0 bg-white">
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <h2 class="h4 fw-bold mb-0 text-primary"><i class="bi bi-shield-lock-fill me-2"></i>Usuarios y Roles (RF-19)</h2>
+        <a href="{% url 'usuario_create' %}" class="btn btn-ies btn-sm"><i class="bi bi-person-plus me-1"></i>Nuevo usuario</a>
+    </div>
+</div>
+<div class="card p-3 mb-3 shadow-sm border-0 bg-white">
+    <form method="get" class="row g-2">
+        <div class="col-md-6"><input type="text" name="q" value="{{ q }}" class="form-control form-control-sm" placeholder="Buscar por usuario, nombre o email..."></div>
+        <div class="col-auto"><button class="btn btn-ies btn-sm">Buscar</button>{% if q %} <a href="{% url 'usuarios_list' %}" class="btn btn-sm btn-outline-secondary">Limpiar</a>{% endif %}</div>
+    </form>
+</div>
+<div class="card shadow-sm border-0 overflow-hidden bg-white">
+    <div class="table-responsive">
+        <table class="table table-hover table-ies align-middle mb-0 small">
+            <thead class="table-light text-uppercase"><tr><th>Usuario</th><th>Nombre</th><th>Email</th><th>Rol</th><th>Estado</th><th>Último acceso</th><th class="text-center">Acciones</th></tr></thead>
+            <tbody>
+            {% for f in filas %}{% with u=f.u %}
+                <tr>
+                    <td class="fw-bold">{{ u.username }}</td>
+                    <td>{{ u.get_full_name|default:"—" }}</td>
+                    <td>{{ u.email|default:"—" }}</td>
+                    <td>{% for r in f.roles %}<span class="badge bg-primary">{{ r }}</span> {% empty %}<span class="text-muted">Sin rol</span>{% endfor %}</td>
+                    <td>{% if u.is_active %}<span class="badge bg-success">Activo</span>{% else %}<span class="badge bg-secondary">Inactivo</span>{% endif %}</td>
+                    <td class="text-muted">{{ u.last_login|date:"d/m/Y H:i"|default:"Nunca" }}</td>
+                    <td class="text-center text-nowrap">
+                        <a href="{% url 'usuario_edit' u.pk %}" class="btn btn-sm btn-outline-primary" title="Editar"><i class="bi bi-pencil"></i></a>
+                        <a href="{% url 'usuario_password' u.pk %}" class="btn btn-sm btn-outline-warning" title="Cambiar contraseña"><i class="bi bi-key"></i></a>
+                        {% if u.pk != request.user.pk %}
+                        <form method="post" action="{% url 'usuario_baja' u.pk %}" class="d-inline">{% csrf_token %}
+                            <button class="btn btn-sm {% if u.is_active %}btn-outline-danger{% else %}btn-outline-success{% endif %}" title="{% if u.is_active %}Desactivar{% else %}Reactivar{% endif %}">
+                                <i class="bi {% if u.is_active %}bi-person-x{% else %}bi-person-check{% endif %}"></i></button>
+                        </form>{% endif %}
+                    </td>
+                </tr>
+            {% endwith %}{% empty %}
+                <tr><td colspan="7" class="text-center py-4 text-muted">Sin usuarios.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if page_obj.has_other_pages %}<div class="card-footer bg-white d-flex justify-content-between small">
+        <span>Página {{ page_obj.number }} de {{ page_obj.paginator.num_pages }}</span>
+        <span>{% if page_obj.has_previous %}<a href="?page={{ page_obj.previous_page_number }}{% if q %}&q={{ q }}{% endif %}">Anterior</a>{% endif %}
+        {% if page_obj.has_next %} <a href="?page={{ page_obj.next_page_number }}{% if q %}&q={{ q }}{% endif %}">Siguiente</a>{% endif %}</span>
+    </div>{% endif %}
+</div>
+{% endblock %}
